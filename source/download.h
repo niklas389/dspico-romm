@@ -74,7 +74,12 @@ bool download_local_name(const char *folder, const char *fs_name, int i,
 
 // Forget the cached folder listing used by download_local's fallback
 void download_cache_invalidate(void);
+// File name stem for tolerant comparison: lower-case letters and digits,
+// Latin-1 accents folded, other non-ASCII bytes kept
+#define DOWNLOAD_STEM_MAX 160
 void download_norm_stem(const char *name, char *out, int len);
+// Extension of a ROM the DSPico can start (nds, dsi, srl, gba, gbc, gb)
+bool download_is_rom_name(const char *name);
 
 // Finds the library copy of a RomM file (archive aware), also under a name
 // that differs only in punctuation, case or accents. name may be NULL.

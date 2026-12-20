@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include "covers.h"
+#include "bgyield.h"
 
 #include <dirent.h>
 #include <stdio.h>
@@ -220,6 +221,7 @@ int cover_fetch(const config_t *cfg, int platform_id, const rom_entry_t *e, int 
         return COV_MISSING;
     }
 
+    bg_yield(); // The cache write blocks: not while the UI animates
     char dir[CFG_PATH_MAX + 32], p[CFG_PATH_MAX + 64], tmp[CFG_PATH_MAX + 72];
     config_path(cfg, "covers", dir, sizeof(dir));
     mkdir(dir, 0777);
@@ -233,6 +235,8 @@ int cover_fetch(const config_t *cfg, int platform_id, const rom_entry_t *e, int 
     unsigned char hdr[8] = { 'R', 'C', 'V', '3', (unsigned char)ow, (unsigned char)oh, 0, 0 };
     bool wr = fwrite(hdr, 1, 8, f) == 8 && fwrite(px, 2, ow * oh, f) == (size_t)(ow * oh);
     wr &= fclose(f) == 0;
+    if (wr)
+        remove(p); // FAT can't rename over an existing (e.g. damaged) file
     if (!wr || rename(tmp, p) != 0)
     {
         remove(tmp);
@@ -261,6 +265,8 @@ bool cover_load(const config_t *cfg, int platform_id, int rom_id, int kind, uint
         ok = fread(out, 2, n, f) == n;
     }
     fclose(f);
+    if (!ok)
+        remove(p); // Damaged cache file: fetched again later
     return ok;
 }
 
@@ -400,5 +406,7 @@ bool platform_icon_load(const config_t *cfg, int platform_id, uint16_t *out, int
         ok = fread(out, 2, (size_t)(*w * *h), f) == (size_t)(*w * *h);
     }
     fclose(f);
+    if (!ok)
+        remove(p); // Damaged (cut-off write): fetched again at the next start
     return ok;
 }

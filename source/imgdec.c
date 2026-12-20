@@ -31,23 +31,32 @@ static uint32_t ticks(void)
 #else
 #include <nds.h>
 
-// Gives the other threads (UI, network) a turn about every 4 ms
+#include "bgyield.h"
+
+extern uint32_t sys_now(void); // DSWiFi's lwIP port: 1 ms tick counter
+
+// Gives the other threads (UI, network) a turn about every 4 ms, measured
+// with the scanline counter, which always runs. (cpuGetTiming() was used here
+// without cpuStartTiming(): it read the profiler's free-running 16-bit timer,
+// so the decoder yielded at irregular intervals, often after every row.)
 static void maybe_yield(void)
 {
-    static uint32_t last;
-    uint32_t now = cpuGetTiming(); // Bus clock ticks (33.5 MHz)
-    if (now - last > BUS_CLOCK / 250)
+    static int last;
+    int d = (int)REG_VCOUNT - last;
+    if (d < 0)
+        d += 263;
+    if (d >= 60 || bg_hold) // 60 of 263 scanlines per frame: 3.8 ms
     {
-        cothread_yield();
-        last = cpuGetTiming();
+        bg_yield(); // Waits while the UI animates
+        last = REG_VCOUNT;
     }
 }
 
 static uint32_t ticks(void)
 {
-    return cpuGetTiming();
+    return sys_now();
 }
-#define TICKS_PER_MS (BUS_CLOCK / 1000)
+#define TICKS_PER_MS 1
 
 // zlib state in ITCM when free (unzip.c), like for zip extraction
 extern voidpf unzip_zalloc(voidpf opaque, uInt items, uInt size);
@@ -110,7 +119,9 @@ static int png_stream(const uint8_t *d, size_t len, bool fill, int maxw, int max
     if (interlace || w <= 0 || h <= 0 || w > 4096 || h > 4096)
         return 0;
     int ch = ctype == 0 ? 1 : ctype == 2 ? 3 : ctype == 3 ? 1 : ctype == 4 ? 2 : ctype == 6 ? 4 : 0;
-    if (!ch || (depth != 8 && depth != 16 && !(depth < 8 && (ctype == 0 || ctype == 3))))
+    bool low = depth == 1 || depth == 2 || depth == 4; // Greyscale and palette only
+    if (!ch || (depth != 8 && depth != 16 && !(low && (ctype == 0 || ctype == 3))) ||
+        (ctype == 3 && depth == 16))
         return 0;
     info->w = w;
     info->h = h;

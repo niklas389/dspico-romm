@@ -57,12 +57,30 @@ static void drive_of(const config_t *cfg, char *out, int out_len)
         snprintf(out, out_len, "%.*s", n, cfg->base_dir);
 }
 
+// One path component from a name RomM sent: no separators (a name such as
+// "../../x.nds" must not leave the library folder) and none of the
+// characters FAT can't store.
+static void safe_component(const char *in, char *out, int out_len)
+{
+    int n = 0;
+    for (; in[n] && n < out_len - 1; n++)
+    {
+        unsigned char c = (unsigned char)in[n];
+        out[n] = (c < 0x20 || strchr("/\\:*?\"<>|", c)) ? '_' : (char)c;
+    }
+    out[n] = 0;
+    if (strcmp(out, ".") == 0 || strcmp(out, "..") == 0)
+        out[0] = '_';
+}
+
 void download_target(const config_t *cfg, const char *folder, const char *fs_name,
                      char *out, int out_len)
 {
-    char drive[16];
+    char drive[16], dir[64], name[256];
     drive_of(cfg, drive, sizeof(drive));
-    snprintf(out, out_len, "%sroms/%s/%s", drive, folder, fs_name);
+    safe_component(folder, dir, sizeof(dir));
+    safe_component(fs_name, name, sizeof(name));
+    snprintf(out, out_len, "%sroms/%s/%s", drive, dir, name);
 }
 
 bool download_exists(const config_t *cfg, const char *folder, const char *fs_name,
@@ -123,7 +141,10 @@ static FILE *open_output(const config_t *cfg, const char *path, uint64_t size,
     setvbuf(f, NULL, _IONBF, 0); // The SD writer writes in large chunks
 
     *n_ext = -1;
-    *raw = cfg->sdraw && sdraw_is_dspico();
+    // Raw sector access goes to the DSpico's card, so only for files on it
+    // ("fat:"): sector numbers of a file on the DSi's own SD slot ("sd:")
+    // would overwrite unrelated sectors of the DSpico card
+    *raw = cfg->sdraw && sdraw_is_dspico() && strncmp(path, "fat:", 4) == 0;
     if (*raw)
     {
         *n_ext = sdraw_map(f, (uint32_t)size, ext, max_ext);
@@ -178,6 +199,7 @@ bool download_rom(const config_t *cfg, int rom_id, const char *fs_name, uint64_t
         return false;
 
     uint64_t offset = 0;
+    bool failed = false; // An attempt ended in a way that can't be resumed
     while (offset < size && res->attempts < DL_ATTEMPTS)
     {
         res->attempts++;
@@ -185,15 +207,20 @@ bool download_rom(const config_t *cfg, int rom_id, const char *fs_name, uint64_t
                       ? sdw_open_raw(f, RING_SIZE, WRITE_CHUNK, ext, n_ext)
                       : (fseek(f, (long)offset, SEEK_SET) == 0
                              ? sdw_open(f, RING_SIZE, WRITE_CHUNK) : NULL);
-        if (w && res->raw)
-            sdw_raw_seek(w, offset);
+        if (w && res->raw && !sdw_raw_seek(w, offset))
+        {
+            sdw_close(w);
+            w = NULL;
+        }
         if (!w)
         {
             snprintf(res->error, sizeof(res->error), "SD writer init failed");
+            failed = true;
             break;
         }
 
         net_result_t r;
+        uint64_t start = offset;
         bool ok = dl_get_range(url_path, offset, size - 1, w, cb, ctx, &r);
         bool wok = sdw_close(w);
         uint64_t written = sdw_last_written();
@@ -203,29 +230,43 @@ bool download_rom(const config_t *cfg, int rom_id, const char *fs_name, uint64_t
         {
             res->cancelled = true;
             snprintf(res->error, sizeof(res->error), "cancelled");
+            failed = true;
             break;
         }
         if (!wok)
         {
             snprintf(res->error, sizeof(res->error), "SD write failed");
+            failed = true;
             break;
         }
-        if (ok && r.status != 206 && !(r.status == 200 && offset == written))
+        // A resumed request must be answered with 206: a 200 is the whole
+        // file from byte 0, already written at the resume position
+        if (r.status == 200 && start != 0)
+        {
+            snprintf(res->error, sizeof(res->error), "server ignored the resume request");
+            failed = true;
+            break;
+        }
+        if (ok && r.status != 206 && r.status != 200)
         {
             snprintf(res->error, sizeof(res->error), "HTTP %ld", r.status);
+            failed = true;
             break;
         }
+        // Raw writes need whole sectors: resume at a sector boundary (the
+        // partial sector is downloaded again), also after a short reply
+        if (res->raw && offset < size)
+            offset &= ~(uint64_t)511;
         if (!ok)
         {
             snprintf(res->error, sizeof(res->error), "%.150s", r.error);
             log_printf("  attempt %d stopped at %llu B: %s\n", res->attempts,
                        (unsigned long long)offset, r.error);
             if (r.status == 401 || r.status == 403 || r.status == 404)
+            {
+                failed = true;
                 break;
-            // Raw writes need whole sectors: resume at a sector boundary
-            // (the partial sector is downloaded again).
-            if (res->raw)
-                offset &= ~(uint64_t)511;
+            }
             net_wifi_ensure();
         }
     }
@@ -233,7 +274,9 @@ bool download_rom(const config_t *cfg, int rom_id, const char *fs_name, uint64_t
     res->bytes = offset < size ? offset : size;
     fclose(f);
 
-    if (offset >= size)
+    // Only a download that ended cleanly with exactly the expected size
+    // becomes the ROM file (an error above may leave offset >= size)
+    if (!failed && offset == size)
     {
         remove(res->path); // Replace an older copy
         download_cache_invalidate();
@@ -242,6 +285,8 @@ bool download_rom(const config_t *cfg, int rom_id, const char *fs_name, uint64_t
         else
             snprintf(res->error, sizeof(res->error), "rename failed (%d)", errno);
     }
+    else if (!res->error[0])
+        snprintf(res->error, sizeof(res->error), "download incomplete");
     if (!res->ok)
         remove(part);
 
@@ -295,33 +340,40 @@ bool download_local_name(const char *folder, const char *fs_name, int i,
     return true;
 }
 
-// File name stem reduced to lower-case letters and digits (accents folded),
-// e.g. "Pokémon - White (USA, Europe)" -> "pokemonwhiteusaeurope"
+// File name stem reduced to lower-case letters and digits (Latin-1 accents
+// folded), e.g. "Pokémon - White (USA, Europe)" -> "pokemonwhiteusaeurope".
+// Other non-ASCII bytes are kept as they are: titles in kana, CJK or Cyrillic
+// must stay different from each other (dropping them left only "japan").
 void download_norm_stem(const char *name, char *out, int len)
 {
     const char *dot = strrchr(name, '.');
     const unsigned char *p = (const unsigned char *)name;
     int n = 0;
-    while (*p && (!dot || (const char *)p < dot) && n < len - 1)
+    while (*p && (!dot || (const char *)p < dot) && n < len - 2)
     {
         unsigned c = *p++;
-        if (c == 0xC3 && *p)
+        if (c == 0xC3 && *p >= 0x80)
         {
-            unsigned d = *p++ | 0x20;
+            unsigned raw = *p++, d = raw | 0x20;
             c = (d >= 0xA0 && d <= 0xA5) ? 'a' : d == 0xA7 ? 'c'
               : (d >= 0xA8 && d <= 0xAB) ? 'e' : (d >= 0xAC && d <= 0xAF) ? 'i'
               : d == 0xB1 ? 'n' : ((d >= 0xB2 && d <= 0xB6) || d == 0xB8) ? 'o'
               : (d >= 0xB9 && d <= 0xBC) ? 'u' : 0;
+            if (!c)
+            {
+                out[n++] = (char)0xC3; // Not a folded letter: kept
+                c = raw;
+            }
         }
         else if (c >= 'A' && c <= 'Z')
             c |= 0x20;
-        if ((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9'))
+        if ((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c >= 0x80)
             out[n++] = (char)c;
     }
     out[n] = 0;
 }
 
-static bool is_rom_ext(const char *name)
+bool download_is_rom_name(const char *name)
 {
     static const char *ext[] = { "nds", "dsi", "srl", "gba", "gbc", "gb" };
     const char *dot = strrchr(name, '.');
@@ -333,14 +385,22 @@ static bool is_rom_ext(const char *name)
     return false;
 }
 
-// ROM files of one folder with their normalized stems (fallback lookup).
-// Rebuilt when another folder is asked for or after a download.
+// Files of one library folder, sorted by name, with the normalized stems of
+// the ROM files. One directory read answers every "is this game on the SD
+// card" question (a stat() per candidate name reads the directory each time:
+// thousands of scans for the save sync of a large platform). Rebuilt when
+// another folder is asked for or after a download.
+typedef struct
+{
+    char name[256];
+    char stem[DOWNLOAD_STEM_MAX]; // "" for files that are not ROMs
+} dirent_c;
+
 static struct
 {
     char folder[32];
     int count;
-    char (*name)[256];
-    char (*stem)[96];
+    dirent_c *e;
     bool valid;
 } dircache;
 
@@ -349,74 +409,99 @@ void download_cache_invalidate(void)
     dircache.valid = false;
 }
 
+static int dc_cmp(const void *a, const void *b)
+{
+    // Case-insensitive like FAT names
+    return strcasecmp(((const dirent_c *)a)->name, ((const dirent_c *)b)->name);
+}
+
 static void dircache_load(const config_t *cfg, const char *folder)
 {
     if (dircache.valid && strcmp(dircache.folder, folder) == 0)
         return;
-    free(dircache.name);
-    free(dircache.stem);
+    free(dircache.e);
     memset(&dircache, 0, sizeof(dircache));
     snprintf(dircache.folder, sizeof(dircache.folder), "%s", folder);
-    dircache.valid = true;
     char path[CFG_PATH_MAX + 64];
     download_target(cfg, folder, "", path, sizeof(path));
     DIR *d = opendir(path);
-    if (!d)
-        return;
-    int cap = 0;
-    struct dirent *de;
-    while ((de = readdir(d)) != NULL)
+    if (d)
     {
-        if (de->d_name[0] == '.' || !is_rom_ext(de->d_name) || strlen(de->d_name) > 255)
-            continue;
-        if (dircache.count == cap)
+        int cap = 0;
+        struct dirent *de;
+        while ((de = readdir(d)) != NULL)
         {
-            cap = cap ? cap * 2 : 32;
-            void *a = realloc(dircache.name, cap * sizeof(*dircache.name));
-            if (!a)
-                break;
-            dircache.name = a;
-            void *b = realloc(dircache.stem, cap * sizeof(*dircache.stem));
-            if (!b)
-                break;
-            dircache.stem = b;
+            if (de->d_name[0] == '.' || strlen(de->d_name) > 255)
+                continue;
+            if (dircache.count == cap)
+            {
+                cap = cap ? cap * 2 : 32;
+                void *a = realloc(dircache.e, cap * sizeof(*dircache.e));
+                if (!a)
+                    break;
+                dircache.e = a;
+            }
+            dirent_c *e = &dircache.e[dircache.count++];
+            snprintf(e->name, sizeof(e->name), "%s", de->d_name);
+            e->stem[0] = 0;
+            if (download_is_rom_name(de->d_name))
+                download_norm_stem(de->d_name, e->stem, sizeof(e->stem));
         }
-        snprintf(dircache.name[dircache.count], 256, "%s", de->d_name);
-        download_norm_stem(de->d_name, dircache.stem[dircache.count], 96);
-        dircache.count++;
+        closedir(d);
+        qsort(dircache.e, dircache.count, sizeof(*dircache.e), dc_cmp);
     }
-    closedir(d);
+    dircache.valid = true; // Only now: the listing is complete
+}
+
+// The folder's file with this name (case-insensitive), or NULL
+static const dirent_c *dircache_find(const char *name)
+{
+    int lo = 0, hi = dircache.count - 1;
+    while (lo <= hi)
+    {
+        int mid = (lo + hi) / 2, c = strcasecmp(name, dircache.e[mid].name);
+        if (c == 0)
+            return &dircache.e[mid];
+        if (c < 0)
+            hi = mid - 1;
+        else
+            lo = mid + 1;
+    }
+    return NULL;
 }
 
 bool download_local(const config_t *cfg, const char *folder, const char *fs_name,
                     char *name, int name_len, uint64_t *size)
 {
-    char cand[256];
-    for (int i = 0; download_local_name(folder, fs_name, i, cand, sizeof(cand)); i++)
-    {
-        if (download_exists(cfg, folder, cand, size))
-        {
-            if (name)
-                snprintf(name, name_len, "%s", cand);
-            return true;
-        }
-    }
-    // Same name apart from punctuation, case and accents, e.g. a ROM unpacked
-    // or copied as "(USA, Europe)" while RomM has "(USA Europe)"
-    char st[96];
-    download_norm_stem(fs_name, st, sizeof(st));
-    if (!st[0])
-        return false;
     dircache_load(cfg, folder);
-    for (int i = 0; i < dircache.count; i++)
-        if (strcmp(st, dircache.stem[i]) == 0 &&
-            download_exists(cfg, folder, dircache.name[i], size))
-        {
-            if (name)
-                snprintf(name, name_len, "%s", dircache.name[i]);
-            return true;
-        }
-    return false;
+    const dirent_c *hit = NULL;
+    char cand[256];
+    for (int i = 0; !hit && download_local_name(folder, fs_name, i, cand, sizeof(cand)); i++)
+        hit = dircache_find(cand);
+    if (!hit)
+    {
+        // Same name apart from punctuation, case and accents, e.g. a ROM
+        // unpacked or copied as "(USA, Europe)" while RomM has "(USA Europe)".
+        // Only when exactly one ROM file matches: a save must never be taken
+        // from (or written next to) another game's file.
+        char st[DOWNLOAD_STEM_MAX];
+        download_norm_stem(fs_name, st, sizeof(st));
+        int matches = 0;
+        for (int i = 0; st[0] && i < dircache.count; i++)
+            if (strcmp(st, dircache.e[i].stem) == 0)
+            {
+                hit = &dircache.e[i];
+                matches++;
+            }
+        if (matches != 1)
+            return false;
+    }
+    // One stat for the size, and in case the file has gone since the listing
+    if (!download_exists(cfg, folder, hit->name, size))
+        return false;
+    if (name)
+        snprintf(name, name_len, "%s", hit->name);
+    return true;
 }
 
 static void *sink_reserve(void *ctx, size_t *avail)
@@ -564,8 +649,13 @@ bool download_extract(const config_t *cfg, const char *folder, const char *zip_n
     if (!res->ok)
         remove(part);
     // A corrupt archive is useless; keep it otherwise (retry without download)
-    if (!res->ok && (strncmp(res->error, "CRC", 3) == 0 ||
-                     strncmp(res->error, "inflate", 7) == 0))
+    static const char *const bad_zip[] = { "CRC", "inflate", "size mismatch", "data ends early",
+                                           "compressed data truncated", "archive truncated",
+                                           "bad local header" };
+    bool corrupt = false;
+    for (size_t i = 0; i < sizeof(bad_zip) / sizeof(bad_zip[0]); i++)
+        corrupt |= strncmp(res->error, bad_zip[i], strlen(bad_zip[i])) == 0;
+    if (!res->ok && corrupt)
     {
         remove(zip_path);
         res->zip_removed = true;

@@ -308,6 +308,13 @@ static size_t write_cb(char *data, size_t size, size_t nmemb, void *userp)
     return len;
 }
 
+static volatile bool g_abort;
+
+void net_abort(bool on)
+{
+    g_abort = on;
+}
+
 static int xferinfo_cb(void *userp, curl_off_t dltotal, curl_off_t dlnow,
                        curl_off_t ultotal, curl_off_t ulnow)
 {
@@ -316,6 +323,8 @@ static int xferinfo_cb(void *userp, curl_off_t dltotal, curl_off_t dlnow,
     (void)dlnow;
 
     xfer_t *x = userp;
+    if (g_abort)
+        return 1; // net_abort(): the UI needs the connection or wants to leave
     if (!x->cb)
         return 0;
 
@@ -346,6 +355,8 @@ static struct curl_slist *setup_handle(CURL *h, const char *url, bool auth,
     curl_easy_setopt(h, CURLOPT_ERRORBUFFER, errbuf);
     curl_easy_setopt(h, CURLOPT_FOLLOWLOCATION, 1L);
     curl_easy_setopt(h, CURLOPT_MAXREDIRS, 3L);
+    // A redirected POST stays a POST (else an upload could "succeed" as a GET)
+    curl_easy_setopt(h, CURLOPT_POSTREDIR, (long)CURL_REDIR_POST_ALL);
 
     if (g_ca_pem)
     {
@@ -470,7 +481,7 @@ bool net_get(const char *path, bool auth, buf_t *out, net_result_t *res)
 {
     xfer_t x = { .mem = out, .res = res };
     bool ok = perform(path, NULL, auth, true, NULL, &x);
-    if (!ok && lost_wifi(res) && net_wifi_ensure())
+    if (!ok && !g_abort && lost_wifi(res) && net_wifi_ensure())
     {
         if (out)
             buf_free(out);
@@ -489,16 +500,25 @@ bool net_send_file(const char *method, const char *path, const char *field,
         snprintf(res->error, sizeof(res->error), "net not initialised");
         return false;
     }
+    // Every step is checked: with a NULL or empty part the request would go
+    // out as a plain GET or with an empty file and still return 200
     curl_mime *mime = curl_mime_init(g_curl);
-    curl_mimepart *part = curl_mime_addpart(mime);
-    curl_mime_name(part, field);
-    curl_mime_filename(part, filename);
-    curl_mime_type(part, "application/octet-stream");
-    curl_mime_data(part, data, len); // curl copies the data
+    curl_mimepart *part = mime ? curl_mime_addpart(mime) : NULL;
+    if (!part || curl_mime_name(part, field) != CURLE_OK ||
+        curl_mime_filename(part, filename) != CURLE_OK ||
+        curl_mime_type(part, "application/octet-stream") != CURLE_OK ||
+        curl_mime_data(part, data, len) != CURLE_OK) // curl copies the data
+    {
+        if (mime)
+            curl_mime_free(mime);
+        memset(res, 0, sizeof(*res));
+        snprintf(res->error, sizeof(res->error), "out of memory for the upload");
+        return false;
+    }
     xfer_t x = { .mem = out, .res = res, .mime = mime,
                  .method = strcmp(method, "POST") == 0 ? NULL : method };
     bool ok = perform(path, NULL, true, true, NULL, &x);
-    if (!ok && lost_wifi(res) && net_wifi_ensure())
+    if (!ok && !g_abort && lost_wifi(res) && net_wifi_ensure())
     {
         if (out)
             buf_free(out);
@@ -513,7 +533,7 @@ bool net_post_json(const char *path, const char *json, bool auth, buf_t *out,
 {
     xfer_t x = { .mem = out, .res = res };
     bool ok = perform(path, json, auth, true, NULL, &x);
-    if (!ok && lost_wifi(res) && net_wifi_ensure())
+    if (!ok && !g_abort && lost_wifi(res) && net_wifi_ensure())
     {
         if (out)
             buf_free(out);
@@ -578,7 +598,7 @@ bool net_get_range(const char *path, uint64_t first, uint64_t last, buf_t *out,
              (unsigned long long)last);
     xfer_t x = { .mem = out, .res = res };
     bool ok = perform(path, NULL, true, false, range, &x);
-    if (!ok && lost_wifi(res) && net_wifi_ensure())
+    if (!ok && !g_abort && lost_wifi(res) && net_wifi_ensure())
     {
         buf_free(out);
         ok = perform(path, NULL, true, false, range, &x);

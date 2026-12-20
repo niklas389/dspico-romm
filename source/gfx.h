@@ -30,6 +30,9 @@ void gfx_init_bottom(void); // Bottom screen again (after the text console)
 void gfx_present(void);     // Waits for VBlank, copies the dirty buffers
 void gfx_present_now(void); // Copies without waiting (progress during downloads)
 void gfx_dirty(uint16_t *fb);
+// Changes with every drawing call on the buffer: tells a screen whether
+// somebody else has drawn over it since its last redraw
+unsigned gfx_serial(const uint16_t *fb);
 
 bool gfx_alloc(void);       // Back buffers only (host)
 

@@ -118,6 +118,11 @@ const char *net_wifi_status(void);
 // Waits up to 20 s. Returns true when associated.
 bool net_wifi_ensure(void);
 
+// While on, running and new requests of the shared handle end with an error
+// within about a second (used to get a stalled background request out of the
+// way). The connection is closed, so only for requests that hang.
+void net_abort(bool on);
+
 // URL-encodes a path segment. The returned string must be freed with free().
 char *net_escape(const char *s);
 

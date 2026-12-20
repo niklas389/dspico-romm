@@ -232,9 +232,22 @@ void ui_draw_game_top(uint16_t *fb, const ui_game_t *g)
     ui_initials(g->name, ini, sizeof(ini));
     if (g->cover)
     {
-        int x0 = cx + (cw - g->cover_w) / 2, y0 = cy + (ch - g->cover_h) / 2;
-        gfx_rrect(fb, x0 - 1, y0 - 1, g->cover_w + 2, g->cover_h + 2, 5, UI_LINE, 0, 0);
-        gfx_blit(fb, x0, y0, g->cover_w, g->cover_h, g->cover, g->cover_w, g->cover_h, 4);
+        // At its own size; a cover smaller than the area in both directions
+        // (small source image) is enlarged to fit
+        int dw = g->cover_w, dh = g->cover_h;
+        if (dw > 0 && dh > 0 && dw < cw && dh < ch)
+        {
+            dh = ch;
+            dw = g->cover_w * ch / g->cover_h;
+            if (dw > cw)
+            {
+                dw = cw;
+                dh = g->cover_h * cw / g->cover_w;
+            }
+        }
+        int x0 = cx + (cw - dw) / 2, y0 = cy + (ch - dh) / 2;
+        gfx_rrect(fb, x0 - 1, y0 - 1, dw + 2, dh + 2, 5, UI_LINE, 0, 0);
+        gfx_blit(fb, x0, y0, dw, dh, g->cover, g->cover_w, g->cover_h, 4);
     }
     else
     {

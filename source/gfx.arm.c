@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: MIT
+// Built as ARM code (file name): the pixel loops need about a quarter fewer
+// instructions than as Thumb code.
 #include "gfx.h"
 
-#include <math.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -9,6 +10,7 @@ uint16_t *gfx_top;
 uint16_t *gfx_bot;
 
 static bool dirty_top, dirty_bot;
+static unsigned serial_top, serial_bot;
 
 bool gfx_alloc(void)
 {
@@ -22,9 +24,20 @@ bool gfx_alloc(void)
 void gfx_dirty(uint16_t *fb)
 {
     if (fb == gfx_top)
+    {
         dirty_top = true;
+        serial_top++;
+    }
     else
+    {
         dirty_bot = true;
+        serial_bot++;
+    }
+}
+
+unsigned gfx_serial(const uint16_t *fb)
+{
+    return fb == gfx_top ? serial_top : serial_bot;
 }
 
 #ifndef GFX_HOST
@@ -110,6 +123,29 @@ static inline void put(uint16_t *fb, int x, int y, gfx_color_t c, int alpha)
     *p = alpha >= 256 ? (c | 0x8000) : gfx_mix(c, *p, alpha);
 }
 
+// One row of n pixels: word stores once aligned
+static inline void fill_row(uint16_t *p, int n, uint16_t c)
+{
+    if (n > 0 && ((uintptr_t)p & 2))
+    {
+        *p++ = c;
+        n--;
+    }
+    typedef uint32_t __attribute__((may_alias)) word_t;
+    uint32_t cc = c | (uint32_t)c << 16;
+    word_t *q = (word_t *)(void *)p;
+    for (; n >= 8; n -= 8, q += 4)
+    {
+        q[0] = cc;
+        q[1] = cc;
+        q[2] = cc;
+        q[3] = cc;
+    }
+    p = (uint16_t *)(void *)q;
+    while (n-- > 0)
+        *p++ = c;
+}
+
 void gfx_fill(uint16_t *fb, int x, int y, int w, int h, gfx_color_t c)
 {
     gfx_dirty(fb);
@@ -120,12 +156,9 @@ void gfx_fill(uint16_t *fb, int x, int y, int w, int h, gfx_color_t c)
     if (w <= 0 || h <= 0)
         return;
     c |= 0x8000;
-    for (int j = 0; j < h; j++)
-    {
-        uint16_t *p = &fb[(y + j) * GFX_W + x];
-        for (int i = 0; i < w; i++)
-            p[i] = c;
-    }
+    uint16_t *p = &fb[y * GFX_W + x];
+    for (int j = 0; j < h; j++, p += GFX_W)
+        fill_row(p, w, c);
 }
 
 void gfx_clear(uint16_t *fb, gfx_color_t c)
@@ -142,9 +175,30 @@ void gfx_vgrad(uint16_t *fb, int x, int y, int w, int h, gfx_color_t c0, gfx_col
 void gfx_shade(uint16_t *fb, int x, int y, int w, int h, gfx_color_t c, int alpha)
 {
     gfx_dirty(fb);
-    for (int j = y; j < y + h; j++)
-        for (int i = x; i < x + w; i++)
-            put(fb, i, j, c, alpha);
+    if (x < 0) { w += x; x = 0; }
+    if (y < 0) { h += y; y = 0; }
+    if (x + w > GFX_W) w = GFX_W - x;
+    if (y + h > GFX_H) h = GFX_H - y;
+    if (w <= 0 || h <= 0 || alpha <= 0)
+        return;
+    if (alpha >= 256)
+    {
+        gfx_fill(fb, x, y, w, h, c);
+        return;
+    }
+    // The colour's share is the same for every pixel
+    int inv = 256 - alpha;
+    int cr = (c & 31) * alpha, cg = ((c >> 5) & 31) * alpha, cb = ((c >> 10) & 31) * alpha;
+    uint16_t *p = &fb[y * GFX_W + x];
+    for (int j = 0; j < h; j++, p += GFX_W)
+        for (int i = 0; i < w; i++)
+        {
+            uint16_t b = p[i];
+            int r = (cr + (b & 31) * inv) >> 8;
+            int g = (cg + ((b >> 5) & 31) * inv) >> 8;
+            int bl = (cb + ((b >> 10) & 31) * inv) >> 8;
+            p[i] = (uint16_t)(0x8000 | bl << 10 | g << 5 | r);
+        }
 }
 
 // --- Rounded corners: coverage of corner pixels, per radius --------------
@@ -166,14 +220,15 @@ static int coverage(int r, int dx, int dy)
         for (int j = 0; j < r; j++)
             for (int i = 0; i < r; i++)
             {
-                // 4x4 supersampling
+                // 4x4 supersampling, in eighths of a pixel (integers: the
+                // CPU has no FPU, and the first use of a radius was a hitch)
                 int in = 0;
                 for (int sy = 0; sy < 4; sy++)
                     for (int sx = 0; sx < 4; sx++)
                     {
-                        float px = i + (sx + 0.5f) / 4 - r;
-                        float py = j + (sy + 0.5f) / 4 - r;
-                        in += px * px + py * py <= (float)r * r;
+                        int px = 8 * i + 2 * sx + 1 - 8 * r;
+                        int py = 8 * j + 2 * sy + 1 - 8 * r;
+                        in += px * px + py * py <= 64 * r * r;
                     }
                 cov_tab[r][j][i] = (uint8_t)(in * 255 / 16);
             }
@@ -232,22 +287,45 @@ void gfx_rrect(uint16_t *fb, int x, int y, int w, int h, int r, gfx_color_t fill
         rrect_fill(fb, x, y, w, h, r, fill);
 }
 
+// Pixels (i0..i1-1, j) of the outline: outer minus inner coverage
+static void rframe_span(uint16_t *fb, int x, int y, int w, int h, int r, int ri, int t,
+                        gfx_color_t c, int j, int i0, int i1)
+{
+    for (int i = i0; i < i1; i++)
+    {
+        int outer = box_cov(i, j, w, h, r);
+        int inner = 0;
+        if (i >= t && j >= t && i < w - t && j < h - t)
+            inner = box_cov(i - t, j - t, w - 2 * t, h - 2 * t, ri);
+        int a = outer - inner;
+        if (a > 0)
+            put(fb, x + i, y + j, c, a);
+    }
+}
+
 void gfx_rframe(uint16_t *fb, int x, int y, int w, int h, int r, gfx_color_t c, int t)
 {
     gfx_dirty(fb);
-    // Outer shape minus inner shape, per pixel
+    // Outer shape minus inner shape. Only rows and columns that can hold
+    // outline pixels are visited: the corner bands and the t-wide edges.
     int ri = r > t ? r - t : 0;
+    int band = r > t ? r : t; // Rows/columns touched by a corner or an edge
+    if (band * 2 >= h || band * 2 >= w)
+    {
+        for (int j = 0; j < h; j++)
+            rframe_span(fb, x, y, w, h, r, ri, t, c, j, 0, w);
+        return;
+    }
     for (int j = 0; j < h; j++)
-        for (int i = 0; i < w; i++)
+    {
+        if (j < band || j >= h - band)
+            rframe_span(fb, x, y, w, h, r, ri, t, c, j, 0, w);
+        else
         {
-            int outer = box_cov(i, j, w, h, r);
-            int inner = 0;
-            if (i >= t && j >= t && i < w - t && j < h - t)
-                inner = box_cov(i - t, j - t, w - 2 * t, h - 2 * t, ri);
-            int a = outer - inner;
-            if (a > 0)
-                put(fb, x + i, y + j, c, a);
+            rframe_span(fb, x, y, w, h, r, ri, t, c, j, 0, t);
+            rframe_span(fb, x, y, w, h, r, ri, t, c, j, w - t, w);
         }
+    }
 }
 
 void gfx_circle(uint16_t *fb, int cx, int cy, int r, gfx_color_t c)
@@ -259,23 +337,57 @@ void gfx_blit(uint16_t *fb, int x, int y, int dw, int dh, const uint16_t *img, i
               int h, int radius)
 {
     gfx_dirty(fb);
-    if (dw <= 0 || dh <= 0)
+    if (dw <= 0 || dh <= 0 || w <= 0 || h <= 0)
         return;
-    for (int j = 0; j < dh; j++)
+    if (radius * 2 > dw) radius = dw / 2;
+    if (radius * 2 > dh) radius = dh / 2;
+    // Visible part
+    int i0 = x < 0 ? -x : 0, i1 = x + dw > GFX_W ? GFX_W - x : dw;
+    int j0 = y < 0 ? -y : 0, j1 = y + dh > GFX_H ? GFX_H - y : dh;
+    if (i0 >= i1 || j0 >= j1)
+        return;
+    // Source position of destination pixel i: i * w / dw, stepped without a
+    // division per pixel (whole step plus an error term)
+    int xstep = w / dw, xrem = w % dw;
+    int ystep = h / dh, yrem = h % dh;
+    int sx0 = (int)((long)i0 * w / dw), ex0 = (int)((long)i0 * w % dw);
+    int sy = (int)((long)j0 * h / dh), ey = (int)((long)j0 * h % dh);
+    for (int j = j0; j < j1; j++)
     {
-        int yy = y + j;
-        if ((unsigned)yy >= GFX_H)
-            continue;
-        const uint16_t *row = img + (j * h / dh) * w;
-        for (int i = 0; i < dw; i++)
+        const uint16_t *row = img + sy * w;
+        uint16_t *d = &fb[(y + j) * GFX_W + x];
+        bool corner_row = radius && (j < radius || j >= dh - radius);
+        int sx = sx0, ex = ex0;
+        for (int i = i0; i < i1; i++)
         {
-            int xx = x + i;
-            if ((unsigned)xx >= GFX_W)
-                continue;
-            int a = radius ? box_cov(i, j, dw, dh, radius) : 256;
-            uint16_t c = row[i * w / dw];
+            uint16_t c = row[sx];
             if (c & 0x8000) // Bit 15 clear: transparent
-                put(fb, xx, yy, c, a);
+            {
+                if (corner_row && (i < radius || i >= dw - radius))
+                {
+                    int a = box_cov(i, j, dw, dh, radius);
+                    if (a >= 256)
+                        d[i] = c;
+                    else if (a > 0)
+                        d[i] = gfx_mix(c, d[i], a);
+                }
+                else
+                    d[i] = c;
+            }
+            sx += xstep;
+            ex += xrem;
+            if (ex >= dw)
+            {
+                ex -= dw;
+                sx++;
+            }
+        }
+        sy += ystep;
+        ey += yrem;
+        if (ey >= dh)
+        {
+            ey -= dh;
+            sy++;
         }
     }
 }

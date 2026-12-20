@@ -2,7 +2,7 @@
 // Host test: decodes a PNG/JPEG cover with stb_image, converts it like the DSi
 // does (covers_img.c) and renders the game screens to a PPM file. Build:
 //   cc -DGFX_HOST -Isource -Isource/third_party/stb -o /tmp/cover_host tools/hosttest/cover_host.c
-//      source/covers_img.c source/gfx.c source/ui.c source/font_data.c stbi_impl.c -lm
+//      source/covers_img.c source/gfx.arm.c source/ui.c source/font_data.c stbi_impl.c -lm
 // (stbi_impl.c: #define STB_IMAGE_IMPLEMENTATION + #include "stb_image.h")
 #include <stdio.h>
 #include <stdlib.h>

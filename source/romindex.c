@@ -316,6 +316,12 @@ static void url_time(const char *in, char *out, int len)
     out[n] = '\0';
 }
 
+static int int_cmp(const void *a, const void *b)
+{
+    int x = *(const int *)a, y = *(const int *)b;
+    return (x > y) - (x < y);
+}
+
 bool idx_sync(const config_t *cfg, rom_index_t *idx, idx_progress_fn cb,
               idx_sync_result_t *res)
 {
@@ -357,6 +363,7 @@ bool idx_sync(const config_t *cfg, rom_index_t *idx, idx_progress_fn cb,
             snprintf(res->error, sizeof(res->error), "ROM list: bad JSON");
             return false;
         }
+        bool have_total = cJSON_IsNumber(cJSON_GetObjectItemCaseSensitive(root, "total"));
         total = (int)jnum(root, "total", total);
         const cJSON *items = cJSON_GetObjectItemCaseSensitive(root, "items");
         int n = cJSON_GetArraySize(items);
@@ -375,52 +382,68 @@ bool idx_sync(const config_t *cfg, rom_index_t *idx, idx_progress_fn cb,
         offset += n;
         if (cb)
             cb(res->fetched, total);
-        if (n < PAGE || offset >= total)
+        // The last page is the short one; "total" only saves the request for
+        // an empty page (without it, it must not end the list after page one)
+        if (n < PAGE || (have_total && offset >= total))
             break;
     }
 
     // Drop ROMs that no longer exist (incremental syncs only see changes).
+    // The id list of the whole library is fetched once per session, and again
+    // whenever this sync brought new or changed ROMs (their ids must be in it).
     if (!res->full)
     {
-        buf_t body = { 0 };
-        net_result_t r;
-        res->requests++;
-        if (net_get("/api/roms/identifiers", true, &body, &r) && r.status == 200)
+        static int *ids_set;
+        static int ids_n;
+        if (!ids_set || res->fetched > 0)
         {
-            cJSON *ids = cJSON_Parse(body.data);
-            int n = cJSON_GetArraySize(ids);
-            if (ids && n > 0)
+            buf_t body = { 0 };
+            net_result_t r;
+            res->requests++;
+            if (net_get("/api/roms/identifiers", true, &body, &r) && r.status == 200)
             {
-                int *set = malloc(n * sizeof(int));
+                cJSON *ids = cJSON_Parse(body.data);
+                int n = cJSON_IsArray(ids) ? cJSON_GetArraySize(ids) : 0;
+                int *set = n > 0 ? malloc(n * sizeof(int)) : NULL;
+                int k = 0;
+                const cJSON *v;
                 if (set)
-                {
-                    int k = 0;
-                    const cJSON *v;
                     cJSON_ArrayForEach(v, ids)
                         if (cJSON_IsNumber(v))
                             set[k++] = v->valueint;
-                    for (int i = 0; i < idx->count;)
-                    {
-                        bool found = false;
-                        for (int j = 0; j < k && !found; j++)
-                            found = set[j] == idx->e[i].id;
-                        if (found)
-                        {
-                            i++;
-                            continue;
-                        }
-                        entry_free(&idx->e[i]);
-                        idx->e[i] = idx->e[--idx->count];
-                        res->removed++;
-                    }
-                    free(set);
+                // Only a complete list of numbers may delete anything: with
+                // an unexpected reply every ROM would be "gone"
+                if (set && k == n)
+                {
+                    qsort(set, k, sizeof(int), int_cmp);
+                    free(ids_set);
+                    ids_set = set;
+                    ids_n = k;
                 }
+                else
+                    free(set);
+                cJSON_Delete(ids);
             }
-            cJSON_Delete(ids);
+            buf_free(&body);
         }
-        buf_free(&body);
+        for (int i = 0; ids_set && ids_n > 0 && i < idx->count;)
+        {
+            if (bsearch(&idx->e[i].id, ids_set, ids_n, sizeof(int), int_cmp))
+            {
+                i++;
+                continue;
+            }
+            entry_free(&idx->e[i]);
+            idx->e[i] = idx->e[--idx->count];
+            res->removed++;
+        }
     }
 
+    res->ms = net_now_ms() - t0;
+    // Nothing new, nothing removed: the index on the SD card is current (the
+    // sort and the rewrite of the whole file would block for nothing)
+    if (!res->full && res->fetched == 0 && res->removed == 0)
+        return true;
     qsort(idx->e, idx->count, sizeof(rom_entry_t), name_cmp);
     res->ms = net_now_ms() - t0;
     if (!idx_save(cfg, idx))
