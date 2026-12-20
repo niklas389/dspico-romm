@@ -4,6 +4,11 @@
 
 // Save sync with RomM (RomM 5.5 save API with device tracking).
 //
+// A slot in RomM 5.5 is a history: every upload with new content adds a
+// version, the newest one is the slot's state. RomM refuses an upload (409)
+// when the device has not synced the newest version, unless the request says
+// overwrite=true.
+//
 // Pico Launcher keeps a game's save next to the ROM: <rom stem>.sav. Per ROM
 // the app compares three states:
 //   L  MD5 of the local .sav
@@ -88,5 +93,14 @@ const char *ss_action_name(int action);
 int ss_decide(bool have_local, bool have_server, const char *local_hash,
               const char *server_hash, bool server_current, const char *base_local,
               const char *base_server);
+
+// The newest version of a ROM in the list (NULL if none).
+const ss_server_save_t *ss_newest(const ss_list_t *l, int rom_id);
+
+// Whether the slot's newest version `now` is still the one a decision was
+// made against (`seen`, valid if had_server). Only then may an upload
+// supersede it with overwrite=true.
+bool ss_same_head(bool had_server, const ss_server_save_t *seen,
+                  const ss_server_save_t *now);
 
 #endif

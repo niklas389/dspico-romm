@@ -73,6 +73,7 @@ bool config_load(config_t *cfg)
     memset(cfg, 0, sizeof(*cfg));
 
     snprintf(cfg->save_slot, sizeof(cfg->save_slot), "autosave");
+    cfg->save_keep = 10;
     cfg->mtu = 1500;
     cfg->zerocopy = true;
     cfg->a7cmd53 = true;
@@ -126,6 +127,11 @@ bool config_load(config_t *cfg)
         {
             if (val[0])
                 snprintf(cfg->save_slot, sizeof(cfg->save_slot), "%s", val);
+        }
+        else if (strcasecmp(key, "save_keep") == 0)
+        {
+            int n = atoi(val);
+            cfg->save_keep = n < 0 ? 0 : n > 100 ? 100 : n;
         }
         else if (strcasecmp(key, "sdraw") == 0)
         {

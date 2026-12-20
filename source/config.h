@@ -15,6 +15,8 @@ typedef struct
     char http_url[CFG_URL_MAX];  // Optional plain-HTTP URL, speed test only
     char token[CFG_TOKEN_MAX];   // Bearer token from device pairing, may be empty
     char save_slot[32];          // RomM save slot to sync (default "autosave")
+    int save_keep;               // Versions RomM keeps per game after an upload
+                                 // (default 10, 0: the server's own limit)
     bool sdraw;                  // DSpico: DMA SD writes for downloads (default on)
     bool zerocopy;               // Zero-copy Wi-Fi RX (default on)
     bool a7cmd53;                // ARM7: status + lookahead in one CMD53 (default on)

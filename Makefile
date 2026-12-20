@@ -46,7 +46,7 @@ LIBDIRS		:= $(DSWIFI_DIR) \
 
 # CJSON_NESTING_LIMIT: cJSON parses recursively; its default of 1000 levels
 # would overflow the 32 KB thread stacks on hostile input (RomM needs < 10).
-DEFINES		:= -DPOC_VERSION=\"0.63.0\" -DTCP_WND_LABEL="\"$(WND_LABEL)\"" \
+DEFINES		:= -DPOC_VERSION=\"0.64.0\" -DTCP_WND_LABEL="\"$(WND_LABEL)\"" \
 		   -DTCP_WND_BYTES=$(WND_BYTES) -DCJSON_NESTING_LIMIT=64 $(EXTRA_DEFINES)
 
 include $(BLOCKSDS)/sys/default_makefiles/rom_arm9/Makefile

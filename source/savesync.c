@@ -419,16 +419,11 @@ void ss_status(const config_t *cfg, const rom_entry_t *e, const char *folder,
     }
 
     // Newest server save of this ROM in the slot
-    for (int i = 0; server && i < server->count; i++)
+    const ss_server_save_t *head = ss_newest(server, e->id);
+    if (head)
     {
-        const ss_server_save_t *s = &server->v[i];
-        if (s->rom_id != e->id)
-            continue;
-        if (!st->have_server || strcmp(s->updated_at, st->srv.updated_at) > 0)
-        {
-            st->srv = *s;
-            st->have_server = true;
-        }
+        st->srv = *head;
+        st->have_server = true;
     }
 
     base_load(cfg, st);
@@ -505,6 +500,22 @@ static bool backup_local(const config_t *cfg, const ss_status_t *st)
     return ok;
 }
 
+// Tells RomM that this device holds a version (after a download, or when the
+// local save turned out to be identical). RomM refuses later uploads from a
+// device that has not synced the slot's newest version.
+static void confirm_holding(int save_id, const char *hash)
+{
+    char json[160], path[64];
+    snprintf(json, sizeof(json), "{\"device_id\":\"%s\",\"content_hash\":\"%s\"}",
+             g_device_id, hash);
+    snprintf(path, sizeof(path), "/api/saves/%d/downloaded", save_id);
+    buf_t body = { 0 };
+    net_result_t res;
+    if (!net_post_json(path, json, true, &body, &res) || res.status != 200)
+        log_printf("  confirm to RomM: HTTP %ld\n", res.status);
+    buf_free(&body);
+}
+
 static bool do_download(const config_t *cfg, const ss_status_t *st, char *err, int err_len)
 {
     char path[160];
@@ -559,16 +570,54 @@ static bool do_download(const config_t *cfg, const ss_status_t *st, char *err, i
     md5_hex(body.data, len, local);
     buf_free(&body);
 
-    // Tell RomM this device has the version now
-    char json[160];
-    snprintf(json, sizeof(json), "{\"device_id\":\"%s\",\"content_hash\":\"%s\"}",
-             g_device_id, st->srv.hash[0] ? st->srv.hash : md5);
-    snprintf(path, sizeof(path), "/api/saves/%d/downloaded", st->srv.id);
-    if (!net_post_json(path, json, true, &body, &res) || res.status != 200)
-        log_printf("  confirm download: HTTP %ld\n", res.status);
-    buf_free(&body);
+    confirm_holding(st->srv.id, st->srv.hash[0] ? st->srv.hash : md5);
 
     base_save(cfg, st->rom_id, local, st->srv.hash[0] ? st->srv.hash : md5, st->srv.id);
+    return true;
+}
+
+// One upload into the slot. RomM adds the content as a new version (content
+// the slot already holds is not stored twice). Returns the HTTP status in
+// *status; on failure err holds RomM's reason when it sent one.
+static bool upload_once(const config_t *cfg, const ss_status_t *st, const char *fname,
+                        const uint8_t *data, size_t len, bool overwrite,
+                        ss_server_save_t *out, long *status, char *err, int err_len)
+{
+    char path[448], keep[48] = "";
+    char *slot = net_escape(cfg->save_slot);
+    if (cfg->save_keep > 0)
+        snprintf(keep, sizeof(keep), "&autocleanup=true&autocleanup_limit=%d",
+                 cfg->save_keep);
+    snprintf(path, sizeof(path),
+             "/api/saves?rom_id=%d&slot=%s&device_id=%s&content_hash=%s%s%s", st->rom_id,
+             slot ? slot : "", g_device_id, st->local_hash,
+             overwrite ? "&overwrite=true" : "", keep);
+    free(slot);
+
+    buf_t body = { 0 };
+    net_result_t res;
+    bool sent = net_send_file("POST", path, "saveFile", fname, data, len, &body, &res);
+    *status = res.status;
+    cJSON *o = body.data ? cJSON_Parse(body.data) : NULL;
+    buf_free(&body);
+    if (!sent || (res.status != 200 && res.status != 201)) // 201: created
+    {
+        const char *detail = jstr(o, "detail");
+        snprintf(err, err_len, "upload failed (HTTP %ld) %.80s", res.status,
+                 detail ? detail : res.error);
+        cJSON_Delete(o);
+        return false;
+    }
+    parse_save(o, out);
+    cJSON_Delete(o);
+    if (out->id <= 0)
+    {
+        // 200 without a save object (a redirect turned into a GET, a proxy
+        // page): recording "in sync" now could later replace the newer local
+        // save by the old server one
+        snprintf(err, err_len, "upload not confirmed by RomM");
+        return false;
+    }
     return true;
 }
 
@@ -584,45 +633,49 @@ static bool do_upload(const config_t *cfg, const ss_status_t *st, char *err, int
     const char *fname = strrchr(st->local_path, '/');
     fname = fname ? fname + 1 : st->local_path;
 
-    char path[320];
-    char *slot = net_escape(cfg->save_slot);
-    if (st->have_server)
-        snprintf(path, sizeof(path), "/api/saves/%d?device_id=%s&content_hash=%s",
-                 st->srv.id, g_device_id, st->local_hash);
-    else
-        snprintf(path, sizeof(path),
-                 "/api/saves?rom_id=%d&slot=%s&device_id=%s&content_hash=%s",
-                 st->rom_id, slot ? slot : "", g_device_id, st->local_hash);
-    free(slot);
-
-    buf_t body = { 0 };
-    net_result_t res;
-    bool ok = net_send_file(st->have_server ? "PUT" : "POST", path, "saveFile", fname,
-                            data, len, &body, &res) &&
-              (res.status == 200 || res.status == 201); // 201: created (POST)
+    // RomM answers 409 when this device has not synced the slot's newest
+    // version. When the list already says so, the plain attempt is skipped:
+    // RomM would only reject it after receiving the whole file.
+    bool refused = st->have_server && !st->srv.current;
+    ss_server_save_t s;
+    long status = 0;
+    bool ok = !refused && upload_once(cfg, st, fname, data, len, false, &s, &status, err,
+                                      err_len);
+    if (!ok && (refused || status == 409))
+    {
+        // The upload was decided against the server state in st (by the
+        // rules, or by the user in a conflict). It may supersede that state,
+        // but not a version that arrived since.
+        ss_list_t now;
+        if (!ss_fetch(cfg, 0, st->rom_id, &now))
+        {
+            if (refused)
+                snprintf(err, err_len, "the newest RomM save could not be checked");
+        }
+        else
+        {
+            const ss_server_save_t *head = ss_newest(&now, st->rom_id);
+            if (ss_same_head(st->have_server, &st->srv, head))
+            {
+                log_printf("  RomM save %d is unchanged, uploading as the newer version\n",
+                           st->srv.id);
+                ok = upload_once(cfg, st, fname, data, len, true, &s, &status, err, err_len);
+            }
+            else if (head)
+                snprintf(err, err_len, "RomM has a newer save now (%.19s), check again",
+                         head->updated_at);
+            else if (refused) // The slot was emptied since the check
+                ok = upload_once(cfg, st, fname, data, len, false, &s, &status, err,
+                                 err_len);
+            // Else: no save in the slot and still refused, err has RomM's reason
+            ss_list_free(&now);
+        }
+    }
     free(data);
     if (!ok)
-    {
-        snprintf(err, err_len, "upload failed (HTTP %ld) %.80s", res.status, res.error);
-        buf_free(&body);
         return false;
-    }
-    cJSON *o = cJSON_Parse(body.data);
-    ss_server_save_t s;
-    parse_save(o, &s);
-    cJSON_Delete(o);
-    buf_free(&body);
-    if (s.id <= 0)
-    {
-        // 200 without a save object (a redirect turned into a GET, a proxy
-        // page): recording "in sync" now could later replace the newer local
-        // save by the old server one
-        snprintf(err, err_len, "upload not confirmed by RomM");
-        return false;
-    }
     log_printf("  uploaded as save %d, server hash %s\n", s.id, s.hash[0] ? s.hash : "-");
-    base_save(cfg, st->rom_id, st->local_hash, s.hash[0] ? s.hash : st->local_hash,
-              s.id ? s.id : st->srv.id);
+    base_save(cfg, st->rom_id, st->local_hash, s.hash[0] ? s.hash : st->local_hash, s.id);
     return true;
 }
 
@@ -636,6 +689,8 @@ bool ss_apply(const config_t *cfg, const ss_status_t *st, int action, char *err,
         return do_upload(cfg, st, err, err_len);
     if (action == SS_IN_SYNC && st->have_local && st->have_server)
     {
+        if (!st->srv.current && st->srv.hash[0])
+            confirm_holding(st->srv.id, st->srv.hash);
         base_save(cfg, st->rom_id, st->local_hash, st->srv.hash, st->srv.id);
         return true;
     }
