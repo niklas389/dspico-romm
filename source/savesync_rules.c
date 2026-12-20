@@ -36,3 +36,30 @@ int ss_decide(bool have_local, bool have_server, const char *local_hash,
         return SS_DOWNLOAD;
     return SS_CONFLICT;
 }
+
+const ss_server_save_t *ss_newest(const ss_list_t *l, int rom_id)
+{
+    const ss_server_save_t *best = NULL;
+    for (int i = 0; l && i < l->count; i++)
+    {
+        const ss_server_save_t *s = &l->v[i];
+        if (s->rom_id != rom_id)
+            continue;
+        // RomM orders a slot by updated_at, which has a resolution of one
+        // second; a tie goes to the higher id
+        int c = best ? strcmp(s->updated_at, best->updated_at) : 1;
+        if (c > 0 || (c == 0 && s->id > best->id))
+            best = s;
+    }
+    return best;
+}
+
+bool ss_same_head(bool had_server, const ss_server_save_t *seen,
+                  const ss_server_save_t *now)
+{
+    if (!had_server || !now)
+        return false;
+    // The same version with the same content. Its updated_at may differ:
+    // RomM moves it when another device uploads identical content.
+    return now->id == seen->id && strcmp(now->hash, seen->hash) == 0;
+}

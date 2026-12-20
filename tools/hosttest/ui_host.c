@@ -3,7 +3,7 @@
 // Renders the UI screens with sample data into PPM files (top above bottom),
 // to check layouts without hardware. Build and run:
 //   cc -O1 -DGFX_HOST -Isource -o /tmp/ui_host tools/hosttest/ui_host.c
-//      source/gfx.c source/ui.c source/font_data.c -lm, then /tmp/ui_host outdir
+//      source/gfx.arm.c source/ui.c source/font_data.c -lm, then /tmp/ui_host outdir
 
 #include <stdio.h>
 #include <string.h>

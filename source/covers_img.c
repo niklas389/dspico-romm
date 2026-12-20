@@ -12,6 +12,10 @@ void cover_set_bg(bool dark)
     (void)dark;
 }
 
+// The scaler only reduces: an output larger than the source would leave
+// rows and columns without any sample (black or stale pixels in the cache
+// file). A source smaller than the wanted size is kept at its own size; the
+// screens scale it up when drawing.
 void rs_geometry(int w, int h, bool fill, int maxw, int maxh, int *cx, int *cy, int *cw,
                  int *ch, int *dw, int *dh)
 {
@@ -23,12 +27,14 @@ void rs_geometry(int w, int h, bool fill, int maxw, int maxh, int *cx, int *cy, 
             sw = (int)((long)h * maxw / maxh);
         else
             sh = (int)((long)w * maxh / maxw);
+        if (sw < 1) sw = 1;
+        if (sh < 1) sh = 1;
         *cx = (w - sw) / 2;
         *cy = (h - sh) / 2;
         *cw = sw;
         *ch = sh;
-        *dw = maxw;
-        *dh = maxh;
+        *dw = sw < maxw ? sw : maxw;
+        *dh = sh < maxh ? sh : maxh;
         return;
     }
     // Whole image, aspect ratio kept
@@ -37,6 +43,11 @@ void rs_geometry(int w, int h, bool fill, int maxw, int maxh, int *cx, int *cy, 
     {
         oh = maxh;
         ow = (int)((long)w * maxh / h);
+    }
+    if (ow > w || oh > h)
+    {
+        ow = w;
+        oh = h;
     }
     *cx = *cy = 0;
     *cw = w;

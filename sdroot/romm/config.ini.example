@@ -5,6 +5,11 @@ url=https://romm.example.com
 ; RomM save slot used for save sync (Grout currently uses "autosave").
 save_slot=autosave
 
+; Versions of a game's save that RomM keeps in the slot after an upload from
+; this device (1-100, older ones are deleted on the server). 0 = send no
+; limit; the server's own applies (MAX_SAVES_PER_SLOT, 50 by default).
+save_keep=10
+
 ; Wi-Fi MTU (576-1500). 1500 gives the largest TCP segments; lower it only
 ; if your network path needs it. DSWiFi's own default is 1300.
 mtu=1500

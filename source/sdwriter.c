@@ -177,7 +177,7 @@ sdwriter_t *sdw_open(FILE *fp, size_t ring_size, size_t chunk)
     w->size = ring_size;
     w->chunk = chunk;
 
-    if (cothread_create(writer_thread, w, 4096, COTHREAD_DETACHED) == -1)
+    if (cothread_create(writer_thread, w, 8192, COTHREAD_DETACHED) == -1)
     {
         free(w->ring);
         free(w);

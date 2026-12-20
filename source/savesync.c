@@ -18,6 +18,7 @@
 #include <dswifi9.h>
 #include <nds.h>
 
+#include "bgyield.h"
 #include "download.h"
 #include "log.h"
 #include "net.h"
@@ -86,7 +87,7 @@ static bool file_md5(const char *path, char out[33], size_t *len)
     {
         mbedtls_md5_update(&c, buf, n);
         total += n;
-        cothread_yield();
+        bg_yield(); // Waits while the UI animates
         if (total > SAVE_MAX)
             break;
     }
@@ -297,6 +298,14 @@ bool ss_fetch(const config_t *cfg, int platform_id, int rom_id, ss_list_t *out)
     }
     cJSON *arr = cJSON_Parse(body.data);
     buf_free(&body);
+    if (!cJSON_IsArray(arr))
+    {
+        // Not a list (out of memory while parsing, or an unexpected reply):
+        // "no saves in RomM" would upload every local save unchecked
+        log_printf("Save sync: the save list is not a JSON array\n");
+        cJSON_Delete(arr);
+        return false;
+    }
     int n = cJSON_GetArraySize(arr);
     out->v = calloc(n ? n : 1, sizeof(ss_server_save_t));
     if (!out->v)
@@ -381,7 +390,22 @@ void ss_status(const config_t *cfg, const rom_entry_t *e, const char *folder,
     download_target(cfg, folder, sav, st->local_path, sizeof(st->local_path));
 
     struct stat sb;
-    if (stat(st->local_path, &sb) == 0)
+    bool exists = stat(st->local_path, &sb) == 0;
+    if (!exists)
+    {
+        // A replace that was cut off between removing the old save and
+        // renaming the new one (write_file): the complete new save is still
+        // there as .tmp
+        char tmp[sizeof(st->local_path) + 8];
+        snprintf(tmp, sizeof(tmp), "%s.tmp", st->local_path);
+        if (stat(tmp, &sb) == 0 && rename(tmp, st->local_path) == 0)
+        {
+            log_printf("Save sync: recovered %s from an interrupted write\n", sav);
+            exists = stat(st->local_path, &sb) == 0;
+        }
+    }
+    bool unreadable = false;
+    if (exists)
     {
         size_t len;
         if (file_md5(st->local_path, st->local_hash, &len))
@@ -390,25 +414,29 @@ void ss_status(const config_t *cfg, const rom_entry_t *e, const char *folder,
             st->local_size = (uint32_t)len;
             st->local_mtime = sb.st_mtime;
         }
+        else
+            unreadable = true;
     }
 
     // Newest server save of this ROM in the slot
-    for (int i = 0; server && i < server->count; i++)
+    const ss_server_save_t *head = ss_newest(server, e->id);
+    if (head)
     {
-        const ss_server_save_t *s = &server->v[i];
-        if (s->rom_id != e->id)
-            continue;
-        if (!st->have_server || strcmp(s->updated_at, st->srv.updated_at) > 0)
-        {
-            st->srv = *s;
-            st->have_server = true;
-        }
+        st->srv = *head;
+        st->have_server = true;
     }
 
     base_load(cfg, st);
 
     st->action = ss_decide(st->have_local, st->have_server, st->local_hash, st->srv.hash,
                            st->srv.current, st->base_local, st->base_server);
+    if (unreadable)
+    {
+        // A save that exists but can't be hashed (read error, larger than
+        // SAVE_MAX) is not "no save": never replace it automatically
+        log_printf("Save sync: %s can't be read or is too large, left alone\n", sav);
+        st->action = SS_ERROR;
+    }
 }
 
 // --- Transfers ------------------------------------------------------------------
@@ -427,10 +455,13 @@ static size_t strip_desmume_footer(const uint8_t *d, size_t len)
     return len;
 }
 
+// Copies the local save to save-backup/ before it is replaced. Whenever the
+// file exists, also if it could not be hashed; copied in pieces (any size).
 static bool backup_local(const config_t *cfg, const ss_status_t *st)
 {
-    if (!st->have_local)
-        return true;
+    struct stat sb;
+    if (stat(st->local_path, &sb) != 0)
+        return true; // Nothing to lose
     char dir[CFG_PATH_MAX + 16];
     config_path(cfg, "save-backup", dir, sizeof(dir));
     mkdir(dir, 0777);
@@ -443,13 +474,46 @@ static bool backup_local(const config_t *cfg, const ss_status_t *st)
              (tm->tm_year + 1900) % 10000, (tm->tm_mon + 1) % 100, tm->tm_mday % 100,
              tm->tm_hour % 100, tm->tm_min % 100, tm->tm_sec % 100, base);
     config_path(cfg, name, path, sizeof(path));
-    uint8_t *data;
-    size_t len;
-    if (!read_file(st->local_path, &data, &len))
+    FILE *in = fopen(st->local_path, "rb");
+    if (!in)
         return false;
-    bool ok = write_file(path, data, len);
-    free(data);
+    FILE *out = fopen(path, "wb");
+    if (!out)
+    {
+        fclose(in);
+        return false;
+    }
+    uint8_t *buf = malloc(16 * 1024);
+    bool ok = buf != NULL;
+    size_t n, total = 0;
+    while (ok && (n = fread(buf, 1, 16 * 1024, in)) > 0)
+    {
+        ok = fwrite(buf, 1, n, out) == n;
+        total += n;
+    }
+    ok = ok && !ferror(in) && total == (size_t)sb.st_size;
+    free(buf);
+    fclose(in);
+    ok = (fclose(out) == 0) && ok;
+    if (!ok)
+        remove(path);
     return ok;
+}
+
+// Tells RomM that this device holds a version (after a download, or when the
+// local save turned out to be identical). RomM refuses later uploads from a
+// device that has not synced the slot's newest version.
+static void confirm_holding(int save_id, const char *hash)
+{
+    char json[160], path[64];
+    snprintf(json, sizeof(json), "{\"device_id\":\"%s\",\"content_hash\":\"%s\"}",
+             g_device_id, hash);
+    snprintf(path, sizeof(path), "/api/saves/%d/downloaded", save_id);
+    buf_t body = { 0 };
+    net_result_t res;
+    if (!net_post_json(path, json, true, &body, &res) || res.status != 200)
+        log_printf("  confirm to RomM: HTTP %ld\n", res.status);
+    buf_free(&body);
 }
 
 static bool do_download(const config_t *cfg, const ss_status_t *st, char *err, int err_len)
@@ -465,6 +529,14 @@ static bool do_download(const config_t *cfg, const ss_status_t *st, char *err, i
         snprintf(err, err_len, res.status == 409 ? "RomM: conflict (HTTP 409)"
                                                  : "download failed (HTTP %ld)",
                  res.status);
+        buf_free(&body);
+        return false;
+    }
+    // An empty or cut-off reply must never replace the save
+    if (body.len == 0 || (st->srv.size && body.len != st->srv.size))
+    {
+        snprintf(err, err_len, "download incomplete (%u of %lu B)", (unsigned)body.len,
+                 (unsigned long)st->srv.size);
         buf_free(&body);
         return false;
     }
@@ -498,16 +570,54 @@ static bool do_download(const config_t *cfg, const ss_status_t *st, char *err, i
     md5_hex(body.data, len, local);
     buf_free(&body);
 
-    // Tell RomM this device has the version now
-    char json[160];
-    snprintf(json, sizeof(json), "{\"device_id\":\"%s\",\"content_hash\":\"%s\"}",
-             g_device_id, st->srv.hash[0] ? st->srv.hash : md5);
-    snprintf(path, sizeof(path), "/api/saves/%d/downloaded", st->srv.id);
-    if (!net_post_json(path, json, true, &body, &res) || res.status != 200)
-        log_printf("  confirm download: HTTP %ld\n", res.status);
-    buf_free(&body);
+    confirm_holding(st->srv.id, st->srv.hash[0] ? st->srv.hash : md5);
 
     base_save(cfg, st->rom_id, local, st->srv.hash[0] ? st->srv.hash : md5, st->srv.id);
+    return true;
+}
+
+// One upload into the slot. RomM adds the content as a new version (content
+// the slot already holds is not stored twice). Returns the HTTP status in
+// *status; on failure err holds RomM's reason when it sent one.
+static bool upload_once(const config_t *cfg, const ss_status_t *st, const char *fname,
+                        const uint8_t *data, size_t len, bool overwrite,
+                        ss_server_save_t *out, long *status, char *err, int err_len)
+{
+    char path[448], keep[48] = "";
+    char *slot = net_escape(cfg->save_slot);
+    if (cfg->save_keep > 0)
+        snprintf(keep, sizeof(keep), "&autocleanup=true&autocleanup_limit=%d",
+                 cfg->save_keep);
+    snprintf(path, sizeof(path),
+             "/api/saves?rom_id=%d&slot=%s&device_id=%s&content_hash=%s%s%s", st->rom_id,
+             slot ? slot : "", g_device_id, st->local_hash,
+             overwrite ? "&overwrite=true" : "", keep);
+    free(slot);
+
+    buf_t body = { 0 };
+    net_result_t res;
+    bool sent = net_send_file("POST", path, "saveFile", fname, data, len, &body, &res);
+    *status = res.status;
+    cJSON *o = body.data ? cJSON_Parse(body.data) : NULL;
+    buf_free(&body);
+    if (!sent || (res.status != 200 && res.status != 201)) // 201: created
+    {
+        const char *detail = jstr(o, "detail");
+        snprintf(err, err_len, "upload failed (HTTP %ld) %.80s", res.status,
+                 detail ? detail : res.error);
+        cJSON_Delete(o);
+        return false;
+    }
+    parse_save(o, out);
+    cJSON_Delete(o);
+    if (out->id <= 0)
+    {
+        // 200 without a save object (a redirect turned into a GET, a proxy
+        // page): recording "in sync" now could later replace the newer local
+        // save by the old server one
+        snprintf(err, err_len, "upload not confirmed by RomM");
+        return false;
+    }
     return true;
 }
 
@@ -523,37 +633,49 @@ static bool do_upload(const config_t *cfg, const ss_status_t *st, char *err, int
     const char *fname = strrchr(st->local_path, '/');
     fname = fname ? fname + 1 : st->local_path;
 
-    char path[320];
-    char *slot = net_escape(cfg->save_slot);
-    if (st->have_server)
-        snprintf(path, sizeof(path), "/api/saves/%d?device_id=%s&content_hash=%s",
-                 st->srv.id, g_device_id, st->local_hash);
-    else
-        snprintf(path, sizeof(path),
-                 "/api/saves?rom_id=%d&slot=%s&device_id=%s&content_hash=%s",
-                 st->rom_id, slot ? slot : "", g_device_id, st->local_hash);
-    free(slot);
-
-    buf_t body = { 0 };
-    net_result_t res;
-    bool ok = net_send_file(st->have_server ? "PUT" : "POST", path, "saveFile", fname,
-                            data, len, &body, &res) &&
-              res.status == 200;
+    // RomM answers 409 when this device has not synced the slot's newest
+    // version. When the list already says so, the plain attempt is skipped:
+    // RomM would only reject it after receiving the whole file.
+    bool refused = st->have_server && !st->srv.current;
+    ss_server_save_t s;
+    long status = 0;
+    bool ok = !refused && upload_once(cfg, st, fname, data, len, false, &s, &status, err,
+                                      err_len);
+    if (!ok && (refused || status == 409))
+    {
+        // The upload was decided against the server state in st (by the
+        // rules, or by the user in a conflict). It may supersede that state,
+        // but not a version that arrived since.
+        ss_list_t now;
+        if (!ss_fetch(cfg, 0, st->rom_id, &now))
+        {
+            if (refused)
+                snprintf(err, err_len, "the newest RomM save could not be checked");
+        }
+        else
+        {
+            const ss_server_save_t *head = ss_newest(&now, st->rom_id);
+            if (ss_same_head(st->have_server, &st->srv, head))
+            {
+                log_printf("  RomM save %d is unchanged, uploading as the newer version\n",
+                           st->srv.id);
+                ok = upload_once(cfg, st, fname, data, len, true, &s, &status, err, err_len);
+            }
+            else if (head)
+                snprintf(err, err_len, "RomM has a newer save now (%.19s), check again",
+                         head->updated_at);
+            else if (refused) // The slot was emptied since the check
+                ok = upload_once(cfg, st, fname, data, len, false, &s, &status, err,
+                                 err_len);
+            // Else: no save in the slot and still refused, err has RomM's reason
+            ss_list_free(&now);
+        }
+    }
     free(data);
     if (!ok)
-    {
-        snprintf(err, err_len, "upload failed (HTTP %ld) %.80s", res.status, res.error);
-        buf_free(&body);
         return false;
-    }
-    cJSON *o = cJSON_Parse(body.data);
-    ss_server_save_t s;
-    parse_save(o, &s);
-    cJSON_Delete(o);
-    buf_free(&body);
     log_printf("  uploaded as save %d, server hash %s\n", s.id, s.hash[0] ? s.hash : "-");
-    base_save(cfg, st->rom_id, st->local_hash, s.hash[0] ? s.hash : st->local_hash,
-              s.id ? s.id : st->srv.id);
+    base_save(cfg, st->rom_id, st->local_hash, s.hash[0] ? s.hash : st->local_hash, s.id);
     return true;
 }
 
@@ -567,6 +689,8 @@ bool ss_apply(const config_t *cfg, const ss_status_t *st, int action, char *err,
         return do_upload(cfg, st, err, err_len);
     if (action == SS_IN_SYNC && st->have_local && st->have_server)
     {
+        if (!st->srv.current && st->srv.hash[0])
+            confirm_holding(st->srv.id, st->srv.hash);
         base_save(cfg, st->rom_id, st->local_hash, st->srv.hash, st->srv.id);
         return true;
     }

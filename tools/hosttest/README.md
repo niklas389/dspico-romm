@@ -9,3 +9,7 @@
 - `dl_host.c` + `dl_server.py`: `source/dl.c` against a local TLS 1.3 server
   (`python3 dl_server.py`, self-signed `cert.pem`/`key.pem` for `localhost`), linked
   against a host build of Mbed TLS 3.6.4 with ASan/UBSan.
+- `savesync_host.c`: the save sync decision table (`source/savesync_rules.c`).
+- `saveflow_host.c`: the save transfers (`source/savesync.c`) against a model of RomM 5.5's
+  save endpoints (versioned slot, 409 for a device that has not synced the newest version).
+  Uses the stand-in headers in `shim/`; link with `-lcrypto`.

@@ -29,6 +29,7 @@
 #include "gfx.h"
 #include "cJSON.h"
 #include "config.h"
+#include "bgyield.h"
 #include "covers.h"
 #include "log.h"
 #include "net.h"
@@ -81,6 +82,52 @@ static bool g_top_header;    // Top screen has the status bar (clock, Wi-Fi)
 static uint32_t g_frames;
 static const char *clock_str(void);
 
+// VBlank counter (IRQ): animations advance by elapsed display frames, so they
+// take the same time however long a redraw takes
+static volatile uint32_t g_vblanks;
+static uint32_t g_vbl_seen;
+static int g_frame_vbl = 1;  // Display frames since the previous frame(), 1..3
+
+// Keys seen pressed at any VBlank since it was last cleared: a tap is not
+// lost while a long step (an artwork download) keeps scanKeys() from running
+static volatile uint16_t g_key_latch;
+
+static void vblank_irq(void)
+{
+    g_vblanks++;
+    g_key_latch |= (uint16_t)(~REG_KEYINPUT & 0x3FF);
+}
+
+// Frame statistics for the log (strip screens): the longest time between two
+// frames shows stalls caused by other threads
+static struct
+{
+    uint32_t last_ms, frames, redraws, draw_ms, draw_max, gap_max, gap_over;
+} g_fstat;
+
+static void fstat_reset(void)
+{
+    memset(&g_fstat, 0, sizeof(g_fstat));
+}
+
+// Call after anything that legitimately takes long (dialogs, downloads)
+static void fstat_skip(void)
+{
+    g_fstat.last_ms = 0;
+}
+
+static void fstat_log(const char *what)
+{
+    if (g_fstat.frames == 0)
+        return;
+    log_printf("[UI] %s: %lu frames, %lu strip redraws (avg %lu ms, max %lu ms), "
+               "longest frame %lu ms, %lu over 50 ms\n", what, (unsigned long)g_fstat.frames,
+               (unsigned long)g_fstat.redraws,
+               (unsigned long)(g_fstat.redraws ? g_fstat.draw_ms / g_fstat.redraws : 0),
+               (unsigned long)g_fstat.draw_max, (unsigned long)g_fstat.gap_max,
+               (unsigned long)g_fstat.gap_over);
+}
+
 // Wi-Fi icon level: -1 not connected, 1..3 bars from the RSSI value.
 // DSWiFi documents 0..255 for WIFIGETDATA_RSSI; the thresholds are a first
 // guess (logged at connect for calibration).
@@ -102,11 +149,36 @@ static void frame(void)
         ui_wifi_level = wifi_level();
         if (g_frames % 600 == 60 || ui_battery < 0)
             ui_battery = (int)(getBatteryLevel() & 0x8F); // Every 10 s (asks the ARM7)
-        if (g_top_header)
-            ui_top_header(gfx_top, "RomM", clock_str());
+        // Redrawn only when it changes (a redraw copies the whole top screen)
+        static char shown_clock[16];
+        static int shown_wifi = -9, shown_bat = -9;
+        const char *c = clock_str();
+        if (g_top_header &&
+            (strcmp(c, shown_clock) != 0 || ui_wifi_level != shown_wifi ||
+             ui_battery != shown_bat))
+        {
+            ui_top_header(gfx_top, "RomM", c);
+            snprintf(shown_clock, sizeof(shown_clock), "%s", c);
+            shown_wifi = ui_wifi_level;
+            shown_bat = ui_battery;
+        }
     }
     gfx_present(); // Waits for VBlank (other threads run meanwhile)
     scanKeys();
+
+    uint32_t v = g_vblanks, dv = v - g_vbl_seen;
+    g_vbl_seen = v;
+    g_frame_vbl = dv < 1 ? 1 : dv > 3 ? 3 : (int)dv;
+    uint32_t now = net_now_ms();
+    if (g_fstat.last_ms)
+    {
+        uint32_t gap = now - g_fstat.last_ms;
+        if (gap > g_fstat.gap_max)
+            g_fstat.gap_max = gap;
+        g_fstat.gap_over += gap > 50;
+    }
+    g_fstat.last_ms = now ? now : 1;
+    g_fstat.frames++;
 }
 
 static const char *clock_str(void)
@@ -136,7 +208,8 @@ static u16 wait_key(void)
     while (1)
     {
         frame();
-        u16 k = keysDown();
+        // Held direction keys repeat (scrolling a page line by line)
+        u16 k = keysDown() | (keysDownRepeat() & (KEY_UP | KEY_DOWN | KEY_LEFT | KEY_RIGHT));
         if (k)
             return k;
     }
@@ -607,10 +680,16 @@ static void step_heartbeat(void)
 
 static char g_user[40];
 
-static bool token_valid(void)
+// *rejected: RomM refused the token (401/403). Any other failure (timeout,
+// 5xx) says nothing about the token, which must be kept then.
+static bool token_valid(bool *rejected)
 {
+    *rejected = false;
     if (g_cfg.token[0] == '\0')
+    {
+        *rejected = true;
         return false;
+    }
 
     buf_t body = { 0 };
     net_result_t res;
@@ -627,7 +706,9 @@ static bool token_valid(void)
         return true;
     }
 
-    log_printf("Token rejected (HTTP %ld)\n", res.status);
+    *rejected = ok && (res.status == 401 || res.status == 403);
+    log_printf("%s (HTTP %ld) %s\n", *rejected ? "Token rejected" : "Sign-in check failed",
+               res.status, ok ? "" : res.error);
     buf_free(&body);
     return false;
 }
@@ -957,7 +1038,8 @@ static void download_to_library(int rom_id, const char *fs_name, uint64_t size,
         {
             if (r.cancelled)
                 message(UI_INFO, "Download cancelled",
-                        "Start it again to continue where it stopped.", NULL);
+                        "The unfinished file was removed. Start the download again when "
+                        "you want the game.", NULL);
             else
                 message(UI_ERROR, "Download failed", r.error, NULL);
             return;
@@ -1037,48 +1119,11 @@ static void dir_list_load(const char *folder, dir_list_t *d)
     qsort(d->names, d->count, sizeof(char *), cmp_str);
 }
 
-// File name stem reduced to lower-case letters and digits (accents folded),
-// e.g. "Pokémon - White (USA, Europe)" -> "pokemonwhiteusaeurope"
-static void norm_stem(const char *name, char *out, int len)
+// Index of the file with this name (case-insensitive), -1 if there is none
+static int dir_list_find(const dir_list_t *d, const char *name)
 {
-    const char *dot = strrchr(name, '.');
-    const unsigned char *p = (const unsigned char *)name;
-    int n = 0;
-    while (*p && (!dot || (const char *)p < dot) && n < len - 1)
-    {
-        unsigned c = *p++;
-        if (c == 0xC3 && *p)
-        {
-            unsigned d = *p++ | 0x20;
-            c = (d >= 0xA0 && d <= 0xA5) ? 'a' : d == 0xA7 ? 'c'
-              : (d >= 0xA8 && d <= 0xAB) ? 'e' : (d >= 0xAC && d <= 0xAF) ? 'i'
-              : d == 0xB1 ? 'n' : ((d >= 0xB2 && d <= 0xB6) || d == 0xB8) ? 'o'
-              : (d >= 0xB9 && d <= 0xBC) ? 'u' : 0;
-        }
-        else if (c >= 'A' && c <= 'Z')
-            c |= 0x20;
-        if ((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9'))
-            out[n++] = (char)c;
-    }
-    out[n] = 0;
-}
-
-static bool is_rom_file(const char *name)
-{
-    static const char *ext[] = { "nds", "dsi", "srl", "gba", "gbc", "gb" };
-    const char *dot = strrchr(name, '.');
-    if (!dot)
-        return false;
-    for (size_t i = 0; i < sizeof(ext) / sizeof(ext[0]); i++)
-        if (strcasecmp(dot + 1, ext[i]) == 0)
-            return true;
-    return false;
-}
-
-static bool dir_list_has(const dir_list_t *d, const char *name)
-{
-    return d->count &&
-           bsearch(&name, d->names, d->count, sizeof(char *), cmp_str) != NULL;
+    char **hit = d->count ? bsearch(&name, d->names, d->count, sizeof(char *), cmp_str) : NULL;
+    return hit ? (int)(hit - d->names) : -1;
 }
 
 static void dir_list_free(dir_list_t *d)
@@ -1282,6 +1327,8 @@ static const char *save_text(int action, int *kind)
 }
 
 // Y: save sync screen for one game
+static bool g_save_applied; // A save was transferred on the save screen
+
 static void save_sync_screen(const rom_entry_t *e, const char *folder)
 {
     if (!save_capable(folder))
@@ -1372,6 +1419,7 @@ static void save_sync_screen(const rom_entry_t *e, const char *folder)
     log_printf("\n[Save sync] %s: %s\n", e->name, ss_action_name(action));
     if (ss_apply(&g_cfg, &st, action, err, sizeof(err)))
     {
+        g_save_applied = true;
         conflict_set(e->id, false);
         v.status = action == SS_UPLOAD ? "Uploaded to RomM" : "Downloaded to the DSi";
         v.kind = UI_OK;
@@ -1498,15 +1546,20 @@ static int tools_menu(const rom_entry_t *e, const char *folder, bool on_sd)
 
 // --- Strip navigation -------------------------------------------------------------
 
-// Moves pos (index * 256) towards sel; true while it moves.
-static bool strip_animate(int *pos, int sel)
+// Moves pos (index * 256) towards sel by one display frame; true while it moves.
+static bool strip_step(int *pos, int sel)
 {
     int target = sel * 256, d = target - *pos;
     if (d == 0)
         return false;
+    // The last quarter pixel is not worth frames of its own (the selected
+    // tile would reach its full size several frames after it seems to stop)
+    if (d >= -4 && d <= 4)
+    {
+        *pos = target;
+        return true;
+    }
     int step = d / 2;
-    if (step == 0)
-        step = d > 0 ? 1 : -1;
     if (d > 0 && step < 48 && d > 48)
         step = 48;
     if (d < 0 && step > -48 && d < -48)
@@ -1518,6 +1571,73 @@ static bool strip_animate(int *pos, int sel)
     if (*pos > target + 2 * 256)
         *pos = target + 2 * 256;
     return true;
+}
+
+// One step per display frame that has passed since the last frame(): the
+// animation takes the same time when a redraw needs more than one frame
+static bool g_anim_fresh; // Selection just changed: the next frame is the first of its move
+
+static bool strip_animate(int *pos, int sel)
+{
+    // The first frame after a selection change takes longer (top screen
+    // redraw, folder count): that time must not eat the animation
+    int steps = g_anim_fresh ? 1 : g_frame_vbl;
+    g_anim_fresh = false;
+    bool moved = false;
+    for (int i = 0; i < steps; i++)
+        moved |= strip_step(pos, sel);
+    return moved;
+}
+
+// Draws the strip only when what it shows has changed, or when something
+// else has drawn on the bottom screen. A redraw costs about a display frame
+// of CPU time; while the strip rests that time goes to the background
+// threads (artwork decoding).
+typedef struct
+{
+    uint32_t sig;
+    unsigned serial;
+    bool valid;
+} strip_cache_t;
+
+static void strip_draw(const ui_strip_t *s, strip_cache_t *c)
+{
+    uint32_t h = 2166136261u;
+#define SIG(v) (h = (h ^ (uint32_t)(v)) * 16777619u)
+    SIG(s->pos_q8);
+    SIG(s->sel);
+    SIG(s->count);
+    SIG(s->letter);
+    SIG(s->status);
+    SIG(s->status == 1 ? (s->anim / 8) % 3 : 0);
+    SIG(ui_dark);
+    SIG((uintptr_t)s->title);
+    SIG((uintptr_t)s->hint);
+    for (const char *p = s->subtitle; p && *p; p++)
+        SIG(*p);
+    for (const char *p = s->caption2; p && *p; p++)
+        SIG(*p);
+    int centre = (s->pos_q8 + 128) >> 8;
+    for (int i = centre - 5; i <= centre + 5; i++)
+        if (i >= 0 && i < s->count)
+        {
+            SIG((uintptr_t)s->tiles[i].img);
+            SIG((uintptr_t)s->tiles[i].name);
+            SIG(s->tiles[i].flags | s->tiles[i].img_w << 8 | s->tiles[i].img_h << 16);
+        }
+#undef SIG
+    if (c->valid && c->sig == h && c->serial == gfx_serial(gfx_bot))
+        return;
+    uint32_t t0 = net_now_ms();
+    ui_draw_strip(gfx_bot, s);
+    uint32_t ms = net_now_ms() - t0;
+    g_fstat.redraws++;
+    g_fstat.draw_ms += ms;
+    if (ms > g_fstat.draw_max)
+        g_fstat.draw_max = ms;
+    c->sig = h;
+    c->serial = gfx_serial(gfx_bot);
+    c->valid = true;
 }
 
 static int strip_keys_move(u16 rep, int sel, int count)
@@ -1562,6 +1682,8 @@ static void games_tiles(games_t *g, int i)
     g->tiles[i].flags = flags;
 }
 
+static int find_rom(const rom_index_t *idx, int id);
+
 static bool games_build(games_t *g)
 {
     int n = g->idx.count;
@@ -1582,6 +1704,8 @@ static bool games_build(games_t *g)
 
     dir_list_t onsd;
     dir_list_load(g->folder, &onsd);
+    // Files that belong to a game of the list (for the log of unknown files)
+    bool *used = calloc(onsd.count ? onsd.count : 1, 1);
     for (int i = 0; i < n; i++)
     {
         const rom_entry_t *e = &g->idx.e[i];
@@ -1589,7 +1713,15 @@ static bool games_build(games_t *g)
         for (int k = 0; !g->on_sd[i] &&
                         download_local_name(g->folder, e->fs_name, k, cand, sizeof(cand));
              k++)
-            g->on_sd[i] = dir_list_has(&onsd, cand);
+        {
+            int j = dir_list_find(&onsd, cand);
+            if (j >= 0)
+            {
+                g->on_sd[i] = true;
+                if (used)
+                    used[j] = true;
+            }
+        }
         ui_initials(e->name, g->labels[i], sizeof(g->labels[i]));
         g->tiles[i] = (ui_tile_t){ e->name, g->labels[i], ui_name_color(e->name), NULL, 0, 0, 0 };
         g->letter[i] = (int8_t)ui_letter_of(e->name);
@@ -1609,62 +1741,63 @@ static bool games_build(games_t *g)
             if (!tab)
                 continue;
             tab[strcspn(tab, "\r\n")] = 0;
-            int id = atoi(line);
-            for (int i = 0; i < n; i++)
-                if (g->idx.e[i].id == id && !g->on_sd[i])
-                    g->on_sd[i] = dir_list_has(&onsd, tab + 1);
+            int j = dir_list_find(&onsd, tab + 1);
+            if (j < 0)
+                continue; // Not in this folder: no need to look for the game
+            int i = find_rom(&g->idx, atoi(line));
+            if (i >= 0)
+            {
+                g->on_sd[i] = true;
+                if (used)
+                    used[j] = true;
+            }
         }
         fclose(f);
     }
     // Last resort: same name apart from punctuation, case and accents (ROMs
-    // unpacked or copied with a slightly different name)
-    char (*stems)[96] = onsd.count ? malloc(onsd.count * sizeof(*stems)) : NULL;
+    // unpacked or copied with a slightly different name). Only when exactly
+    // one ROM file matches, like download_local.
+    char (*stems)[DOWNLOAD_STEM_MAX] = onsd.count ? malloc(onsd.count * sizeof(*stems)) : NULL;
     if (stems)
     {
         for (int j = 0; j < onsd.count; j++)
         {
             stems[j][0] = 0;
-            if (is_rom_file(onsd.names[j]))
-                norm_stem(onsd.names[j], stems[j], sizeof(stems[j]));
+            if (download_is_rom_name(onsd.names[j]))
+                download_norm_stem(onsd.names[j], stems[j], sizeof(stems[j]));
         }
         for (int i = 0; i < n; i++)
         {
             if (g->on_sd[i])
                 continue;
-            char st[96];
-            norm_stem(g->idx.e[i].fs_name, st, sizeof(st));
+            char st[DOWNLOAD_STEM_MAX];
+            download_norm_stem(g->idx.e[i].fs_name, st, sizeof(st));
+            int hit = -1, matches = 0;
             for (int j = 0; st[0] && j < onsd.count; j++)
                 if (strcmp(st, stems[j]) == 0)
                 {
-                    g->on_sd[i] = true;
-                    log_printf("[Library] %s: matched %s\n", g->idx.e[i].fs_name, onsd.names[j]);
-                    break;
+                    hit = j;
+                    matches++;
                 }
+            if (matches == 1)
+            {
+                g->on_sd[i] = true;
+                if (used)
+                    used[hit] = true;
+                log_printf("[Library] %s: matched %s\n", g->idx.e[i].fs_name, onsd.names[hit]);
+            }
         }
         free(stems);
     }
-    // Diagnostics: ROM files in the folder that match no game
+    // Diagnostics: ROM files in the folder that belong to no game
     int unmatched = 0;
-    for (int j = 0; j < onsd.count && unmatched < 8; j++)
-    {
-        if (!is_rom_file(onsd.names[j]))
-            continue;
-        bool used = false;
-        for (int i = 0; i < n && !used; i++)
+    for (int j = 0; used && j < onsd.count && unmatched < 8; j++)
+        if (!used[j] && download_is_rom_name(onsd.names[j]))
         {
-            char cand[256];
-            for (int k = 0; !used && download_local_name(g->folder, g->idx.e[i].fs_name, k,
-                                                         cand, sizeof(cand));
-                 k++)
-                used = strcasecmp(cand, onsd.names[j]) == 0;
-        }
-        if (!used)
-        {
-            log_printf("[Library] roms/%s/%s: no exact match in RomM\n", g->folder,
-                       onsd.names[j]);
+            log_printf("[Library] roms/%s/%s: no match in RomM\n", g->folder, onsd.names[j]);
             unmatched++;
         }
-    }
+    free(used);
     for (int i = 0; i < n; i++)
         games_tiles(g, i);
     dir_list_free(&onsd);
@@ -1697,30 +1830,26 @@ static void games_free(games_t *g)
 // L/R: first game of the previous/next letter
 static int letter_jump(const games_t *g, int sel, int dir)
 {
+    // By runs of equal letters in list order. The list is sorted by the raw
+    // name, the letter ignores leading punctuation and accents, so letters
+    // are not always ascending ("'Splosion Man" sorts first, but is an S).
     int n = g->idx.count, cur = g->letter[sel];
-    if (dir < 0)
+    if (dir > 0)
     {
-        // To the first game of this letter, else of the previous letter
-        int first = -1;
-        for (int i = 0; i < n; i++)
-            if (g->letter[i] == cur)
-            {
-                first = i;
-                break;
-            }
-        if (first >= 0 && first < sel)
-            return first;
-        for (int l = cur - 1; l >= 0; l--)
-            for (int i = 0; i < n; i++)
-                if (g->letter[i] == l)
-                    return i;
+        for (int i = sel + 1; i < n; i++)
+            if (g->letter[i] != cur)
+                return i; // First game of the next run
         return sel;
     }
-    for (int l = cur + 1; l < 27; l++)
-        for (int i = 0; i < n; i++)
-            if (g->letter[i] == l)
-                return i;
-    return sel;
+    int first = sel;
+    while (first > 0 && g->letter[first - 1] == cur)
+        first--;
+    if (first < sel || first == 0)
+        return first; // First game of this run
+    int i = first - 1; // Last game of the previous run: go to its first
+    while (i > 0 && g->letter[i - 1] == g->letter[i])
+        i--;
+    return i;
 }
 
 static int g_top_cover_w, g_top_cover_h;
@@ -1737,7 +1866,7 @@ static void game_top(games_t *g, int sel, const char *summary, const uint16_t *c
         if (g->save[sel] >= 0)
             t.save = save_text(g->save[sel], &t.save_kind);
         else
-            t.save = "checking...";
+            t.save = g->have_srv ? "checking..." : "not checked (RomM not reached)";
     }
     ui_wifi_level = wifi_level();
     ui_draw_game_top(gfx_top, &t);
@@ -1905,16 +2034,20 @@ typedef struct
     volatile bool pause, stop;
     volatile bool busy, exited;
     volatile int fetched;    // Covers added (main reloads images when it changes)
+    int net_fails;           // Fetches in a row that failed without an HTTP answer
 } covw_t;
+
+#define COVW_MAX_FAILS 3     // Then no more artwork fetches in this game list
 
 static int covw_thread(void *arg)
 {
     covw_t *w = arg;
     while (!w->stop)
     {
-        if (w->pause)
+        if (w->pause || bg_hold)
         {
-            // Sleep, not spin: a paused worker must not take CPU from downloads
+            // Sleep, not spin: a paused worker must not take CPU from downloads.
+            // No new job either while the strip animates.
             w->busy = false;
             cothread_yield_irq(IRQ_VBLANK);
             continue;
@@ -1939,7 +2072,7 @@ static int covw_thread(void *arg)
             w->fetched++;
             pick = -2;
         }
-        else if (w->resting)
+        else if (w->resting && w->net_fails < COVW_MAX_FAILS)
         {
             // Downloads only while the selection rests: decoding blocks the
             // CPU. First the top screen image of the selected game, then strip
@@ -1961,7 +2094,16 @@ static int covw_thread(void *arg)
         {
             // Main pauses the worker only between jobs, so g is still valid
             int r = cover_fetch(&g_cfg, g->platform_id, &g->idx.e[pick], kind);
-            uint8_t v = (uint8_t)(r == COV_MISSING ? COV_FAILED : r);
+            // A fetch the UI cut short (covw_pause) is simply tried again.
+            // Without an answer several times in a row (Wi-Fi or RomM gone),
+            // fetching stops: each try would hold the connection for its
+            // whole timeout.
+            bool cut = r == COV_MISSING && w->pause;
+            w->net_fails = r == COV_MISSING && !cut ? w->net_fails + 1 : 0;
+            if (w->net_fails == COVW_MAX_FAILS)
+                log_printf("[Cover] %d fetches failed in a row: no more in this list\n",
+                           COVW_MAX_FAILS);
+            uint8_t v = (uint8_t)(cut ? COV_MISSING : r == COV_MISSING ? COV_FAILED : r);
             if (kind == COV_TOP)
                 g->covp[pick] = v;
             else
@@ -1996,19 +2138,39 @@ static bool covw_start(covw_t *w, games_t *g)
     return true;
 }
 
-// Waits until the worker is between jobs and keeps it there
+// Waits until the worker is between jobs and keeps it there. A job is at most
+// one artwork fetch; if it hangs (Wi-Fi or RomM gone), the request is cut off
+// instead of making the keys wait for its timeout.
+static void covw_wait(covw_t *w, volatile bool *until_clear, bool until_set)
+{
+    bg_hold = false; // The worker must be able to finish its job
+    for (int f = 0; (until_set ? !*until_clear : *until_clear) && !w->exited; f++)
+    {
+        if (f == 30)
+        {
+            ui_progress_t p = { "One moment", NULL, -1, "Finishing an artwork download...",
+                                NULL, { NULL }, 0, NULL, UI_INFO };
+            ui_draw_progress(gfx_bot, &p);
+        }
+        if (f == 120)
+            net_abort(true);
+        frame();
+    }
+    net_abort(false);
+    fstat_skip();
+}
+
 static void covw_pause(covw_t *w)
 {
     w->pause = true;
-    while (w->busy && !w->exited)
-        frame();
+    covw_wait(w, &w->busy, false);
 }
 
 static void covw_stop(covw_t *w)
 {
+    w->pause = true; // Marks a fetch that is cut off as "try again"
     w->stop = true;
-    while (!w->exited)
-        frame();
+    covw_wait(w, &w->exited, true);
 }
 
 // Loads cached tiles near the selection (one SD read per frame) and frees far ones
@@ -2072,6 +2234,7 @@ static void art_bulk(games_t *g)
     int done = 0, loaded = 0, none = 0, failed = 0;
     uint32_t t0 = net_now_ms();
     bool cancel = false;
+    g_key_latch = 0;
     for (int i = 0; i < n && !cancel; i++)
         for (int kind = COV_TILE; kind <= COV_TOP && !cancel; kind++)
         {
@@ -2094,7 +2257,7 @@ static void art_bulk(games_t *g)
             ui_draw_progress(gfx_bot, &p);
             gfx_present_now();
             scanKeys();
-            if (keysDown() & KEY_B)
+            if ((keysDown() | g_key_latch) & KEY_B)
             {
                 cancel = true;
                 break;
@@ -2184,6 +2347,9 @@ static void browse_platform(int platform_id, const char *platform_name,
             sel = g.idx.count - 1;
         int pos = sel * 256, idle = 0, shown = -1, cover_for = -1, seen_fetched = 0;
         int save_shown = -1, summary_for = -1;
+        int drawn_pos = -1; // Scroll position of the strip frame on screen
+        strip_cache_t sc = { 0 };
+        fstat_reset();
         bool leave = false, offline = false;
         u16 pending = 0; // Key held back until the background update is taken
         static char summary[600];
@@ -2254,8 +2420,9 @@ static void browse_platform(int platform_id, const char *platform_name,
             {
                 // SD reads and top screen redraws only once the strip stands
                 // still: during the animation they made it stop and jump
+                // (the frame at the rest position must be on screen first)
                 idle++;
-                bool still = pos == sel * 256;
+                bool still = pos == sel * 256 && drawn_pos == pos;
                 if (still && idle >= 3 && cover_for != sel && g.covp[sel] == COV_CACHED)
                 {
                     // Cover (also when it arrives later while resting)
@@ -2272,6 +2439,7 @@ static void browse_platform(int platform_id, const char *platform_name,
                     summary_for = sel;
                     game_summary(e->id, summary, sizeof(summary), NULL, 0);
                     save_shown = g.save[sel];
+                    games_tiles(&g, sel); // Conflict mark as in the status text
                     game_top(&g, sel, summary, cover_for == sel ? top_cover : NULL);
                 }
                 else if (summary_for == sel && g.save[sel] != save_shown)
@@ -2291,7 +2459,8 @@ static void browse_platform(int platform_id, const char *platform_name,
                 (void)seen_fetched;
                 // Strip images: one SD read per frame, only when the strip
                 // stands still (no reads while scrolling)
-                if (pos == sel * 256 && !(keysHeld() & (KEY_LEFT | KEY_RIGHT)))
+                if (pos == sel * 256 && drawn_pos == pos &&
+                    !(keysHeld() & (KEY_LEFT | KEY_RIGHT)))
                     games_load_tiles(&g, sel);
             }
 
@@ -2301,7 +2470,11 @@ static void browse_platform(int platform_id, const char *platform_name,
                              "\xE2\x97\x80\xE2\x96\xB6 game  L/R letter  A details  Y save  B back" };
             s.status = bg_running ? 1 : offline ? 2 : 0;
             s.anim = (int)g_frames;
-            ui_draw_strip(gfx_bot, &s);
+            strip_draw(&s, &sc);
+            drawn_pos = pos;
+            // Background threads wait while the strip moves (cleared below
+            // before anything else runs on this thread)
+            bg_hold = pos != sel * 256;
             frame();
             strip_animate(&pos, sel);
 
@@ -2320,6 +2493,7 @@ static void browse_platform(int platform_id, const char *platform_name,
             if (nsel != sel)
             {
                 sel = nsel;
+                g_anim_fresh = true;
                 continue;
             }
             // Everything below may use the network: the update finishes first,
@@ -2327,9 +2501,15 @@ static void browse_platform(int platform_id, const char *platform_name,
             const u16 net_keys = KEY_START | KEY_B | KEY_X | KEY_SELECT | KEY_Y | KEY_A;
             if ((k & net_keys) && bg_running)
             {
+                bg_hold = false;
                 bgsync_wait(&bg, &bg_running);
                 pending = k & net_keys;
                 continue;
+            }
+            if (k & net_keys)
+            {
+                bg_hold = false;
+                fstat_skip(); // Dialogs and downloads are not frame stalls
             }
             if ((k & net_keys) && cw_running)
                 covw_pause(&cw);
@@ -2365,9 +2545,23 @@ static void browse_platform(int platform_id, const char *platform_name,
                 g.save[sel] = -1;
                 shown = -1;
             }
+            if (g_save_applied)
+            {
+                // A save went up or down: the save list fetched on entry is
+                // out of date (the status would point the wrong way)
+                g_save_applied = false;
+                ss_list_t fresh;
+                if (g.have_srv && ss_fetch(&g_cfg, platform_id, 0, &fresh))
+                {
+                    ss_list_free(&g.srv);
+                    g.srv = fresh;
+                }
+            }
             if (cw_running && !leave && !g_quit)
                 cw.pause = false;
         }
+        bg_hold = false;
+        fstat_log(platform_name);
         if (cw_running)
         {
             covw_stop(&cw);
@@ -2418,12 +2612,28 @@ static void platform_label(const char *folder, char *out, int len)
     out[n] = 0;
 }
 
+// Games in the library folder: files that are not saves, archives or
+// unfinished downloads (Pico Launcher keeps the .sav files next to the ROMs)
 static int count_files(const char *folder)
 {
-    dir_list_t d;
-    dir_list_load(folder, &d);
-    int n = d.count;
-    dir_list_free(&d);
+    char path[CFG_PATH_MAX + 64];
+    download_target(&g_cfg, folder, "", path, sizeof(path));
+    DIR *dir = opendir(path);
+    if (!dir)
+        return 0;
+    int n = 0;
+    struct dirent *de;
+    while ((de = readdir(dir)) != NULL)
+    {
+        const char *dot = strrchr(de->d_name, '.');
+        if (de->d_name[0] == '.' || de->d_type == DT_DIR)
+            continue;
+        if (dot && (!strcasecmp(dot, ".sav") || !strcasecmp(dot, ".part") ||
+                    !strcasecmp(dot, ".tmp") || download_is_archive(de->d_name)))
+            continue;
+        n++;
+    }
+    closedir(dir);
     return n;
 }
 
@@ -2532,6 +2742,7 @@ static void step_platforms(void)
     ui_tile_t *tiles = calloc(count, sizeof(ui_tile_t));
     int *map = calloc(count, sizeof(int));
     int sel = 0, pos = 0, shown = -1;
+    strip_cache_t psc = { 0 };
     while (!g_quit)
     {
         int n = 0;
@@ -2576,7 +2787,7 @@ static void step_platforms(void)
                          p ? cap : NULL, NULL, 0,
                          edit ? "A: hide / show  Y: done"
                               : "A open  X sync saves  Y show/hide  SELECT tools" };
-        ui_draw_strip(gfx_bot, &s);
+        strip_draw(&s, &psc);
         frame();
         strip_animate(&pos, sel);
 
@@ -2589,6 +2800,7 @@ static void step_platforms(void)
         if (nsel != sel)
         {
             sel = nsel;
+            g_anim_fresh = true;
             continue;
         }
         if (k & KEY_START)
@@ -2694,6 +2906,7 @@ int main(int argc, char **argv)
     defaultExceptionHandler();
 
     gfx_init();
+    irqSet(IRQ_VBLANK, vblank_irq);
     log_set_echo(false);
     keysSetRepeat(14, 3);
     splash_top(NULL);
@@ -2703,7 +2916,11 @@ int main(int argc, char **argv)
     // Run the SD driver on the ARM9 so the ARM7 is free for Wi-Fi.
     dldiSetMode(DLDI_MODE_ARM9);
 #endif
-    if (!fatInitDefault())
+    // 64 pages = 256 KB sector cache (default: 20 KB). Opening a file scans
+    // its directory; the artwork folders hold thousands of entries, and with
+    // the small cache every open read them from the SD card again. Raw DSpico
+    // writes invalidate the cached sectors they touch (sdraw.c).
+    if (!fatInit(64, true))
     {
         step_mark(ST_SD, 3, NULL);
         fatal("No SD card access\nThe SD card could not be read (FAT init failed).");
@@ -2734,7 +2951,7 @@ int main(int argc, char **argv)
     cover_tile_box2d = g_cfg.art_box2d;
     ui_settings_load();
     g_theme_ready = true;
-    step_mark(ST_SD, 1, NULL);
+    step_mark(ST_SD, 2, NULL); // Drawn now that the theme is known: done
     log_printf("Artwork in the strip: %s\n", g_cfg.art_box2d ? "box2d" : "cover");
     log_file_only("URL: %s insecure=%d verbose=%d\n", g_cfg.url, g_cfg.insecure,
                   g_cfg.verbose);
@@ -2761,12 +2978,18 @@ int main(int argc, char **argv)
     step_heartbeat();
 
     step_mark(ST_LOGIN, 1, NULL);
-    if (!token_valid())
+    bool rejected;
+    if (!token_valid(&rejected))
     {
+        // Only a refused token is deleted: after a timeout or a server error
+        // it may still be good, and pairing again would be for nothing
+        if (!rejected)
+            fatal("Sign-in check failed\nRomM did not answer correctly. The saved sign-in "
+                  "was kept. Please try again.");
         config_delete_token(&g_cfg);
         g_cfg.token[0] = '\0';
         step_pair();
-        if (!token_valid())
+        if (!token_valid(&rejected))
             fatal("Sign-in failed\nThe new token does not work.");
     }
     step_mark(ST_LOGIN, 2, g_user);
